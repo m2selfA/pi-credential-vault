@@ -1,0 +1,512 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type {
+	ExtensionAPI,
+	ExtensionCommandContext,
+	ExtensionContext,
+	RegisteredCommand,
+	ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { generateAgeIdentity } from "../backends/age-backend.js";
+import type { CredentialEntry } from "../types.js";
+
+const tmp = mkdtempSync(join(tmpdir(), "vault-ext-test-"));
+const agentDir = join(tmp, ".pi", "agent");
+const identityPath = join(tmp, "age.txt");
+const vaultPath = join(agentDir, "vault.age.json");
+const settingsPath = join(agentDir, "settings.json");
+
+vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
+	const original =
+		await importOriginal<typeof import("@earendil-works/pi-coding-agent")>();
+	return {
+		...original,
+		getAgentDir: () => agentDir,
+	};
+});
+
+const { default: vaultExtension } = await import("../extension.js");
+
+function createFakePiHarness() {
+	const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+	const tools = new Map<string, ToolDefinition<any, any, any>>();
+	const commands = new Map<string, RegisteredCommand>();
+	const eventHandlers = new Map<string, Array<(data: any) => void>>();
+	const registeredProviders: unknown[] = [];
+	const unregisteredProviders: string[] = [];
+	let currentModel: any = {
+		provider: "anthropic",
+		id: "claude-sonnet-4-5",
+		api: "anthropic-messages",
+	};
+
+	const setModelMock = vi.fn(async (model: any) => {
+		currentModel = model;
+		return true;
+	});
+
+	const pi = {
+		on(event: string, handler: (event: any, ctx: any) => any) {
+			const list = handlers.get(event) ?? [];
+			list.push(handler);
+			handlers.set(event, list);
+			return () => {};
+		},
+		registerTool(def: ToolDefinition<any, any, any>) {
+			tools.set(def.name, def);
+		},
+		registerCommand(name: string, options: Omit<RegisteredCommand, "name" | "sourceInfo">) {
+			commands.set(name, {
+				name,
+				sourceInfo: {} as any,
+				...options,
+			});
+		},
+		registerProvider(providerOrName: unknown) {
+			registeredProviders.push(providerOrName);
+		},
+		unregisterProvider(name: string) {
+			unregisteredProviders.push(name);
+		},
+		setModel: setModelMock,
+		events: {
+			emit(channel: string, data: unknown) {
+				for (const fn of eventHandlers.get(channel) ?? []) {
+					fn(data);
+				}
+			},
+			on(channel: string, handler: (data: any) => void) {
+				const list = eventHandlers.get(channel) ?? [];
+				list.push(handler);
+				eventHandlers.set(channel, list);
+				return () => {};
+			},
+		},
+	} as unknown as ExtensionAPI;
+
+	const notifications: Array<{ message: string; type?: string }> = [];
+	const statuses = new Map<string, string | undefined>();
+	let nextConfirm = true;
+	const selectMock = vi.fn(async (_title: string, _options: string[]) => "Allow once");
+	const modelRegistry = {
+		getAll: () => [
+			{
+				provider: "anthropic",
+				id: "claude-sonnet-4-5",
+				name: "Claude Sonnet",
+				api: "anthropic-messages",
+			},
+			{
+				provider: "openrouter",
+				id: "deepseek/deepseek-v4",
+				name: "DeepSeek V4",
+				api: "openai-completions",
+			},
+		],
+		getAvailable: () => [
+			{
+				provider: "anthropic",
+				id: "claude-sonnet-4-5",
+				name: "Claude Sonnet",
+				api: "anthropic-messages",
+			},
+			{
+				provider: "openrouter",
+				id: "deepseek/deepseek-v4",
+				name: "DeepSeek V4",
+				api: "openai-completions",
+			},
+		],
+		getRegisteredProviderIds: () => [],
+		getProvider: () => undefined,
+		refresh: vi.fn(async () => ({ aborted: false, errors: new Map() })),
+	};
+
+	const ctx = {
+		cwd: tmp,
+		mode: "print",
+		hasUI: false,
+		model: currentModel,
+		modelRegistry,
+		ui: {
+			notify(message: string, type?: string) {
+				notifications.push({ message, type });
+			},
+			setStatus(key: string, text: string | undefined) {
+				statuses.set(key, text);
+			},
+			async confirm() {
+				return nextConfirm;
+			},
+			async input() {
+				return undefined;
+			},
+			select: selectMock,
+		},
+	} as unknown as ExtensionCommandContext & ExtensionContext;
+
+	return {
+		pi,
+		ctx,
+		handlers,
+		tools,
+		commands,
+		notifications,
+		statuses,
+		registeredProviders,
+		unregisteredProviders,
+		setModelMock,
+		selectMock,
+		setNextConfirm(val: boolean) {
+			nextConfirm = val;
+		},
+	};
+}
+
+beforeEach(async () => {
+	rmSync(tmp, { recursive: true, force: true });
+	mkdirSync(agentDir, { recursive: true });
+	await generateAgeIdentity(identityPath);
+	writeFileSync(
+		settingsPath,
+		JSON.stringify(
+			{
+				"pi-credential-vault": {
+					backend: "age",
+					managedProviders: "all",
+					excludeProviders: ["openai-codex"],
+					injectPromptContext: true,
+					age: {
+						identityPath,
+						vaultPath,
+					},
+				},
+			},
+			null,
+			2,
+		),
+	);
+});
+
+afterEach(() => {
+	rmSync(tmp, { recursive: true, force: true });
+});
+
+describe("vaultExtension tools, prompt injection, and commands", () => {
+	it("injects credential descriptions into before_agent_start without leaking secrets", async () => {
+		const harness = createFakePiHarness();
+		await vaultExtension(harness.pi);
+
+		let api: any;
+		harness.pi.events.emit("credential-vault:get-api", (v: any) => {
+			api = v;
+		});
+		expect(api).toBeDefined();
+
+		await api.getBackend().set("anthropic", {
+			type: "api_key",
+			key: "sk-ant-super-secret",
+			description: "Work Anthropic production key",
+			usageHint: "Use for complex code architecture and reviews",
+			tags: ["work", "prod"],
+		} satisfies CredentialEntry);
+
+		await api.getBackend().set("github-work", {
+			type: "secret",
+			value: "ghp_work_secret_token_987654",
+			envVar: "GITHUB_TOKEN",
+			description: "Acme Corp GitHub PAT",
+			usageHint: "Use when running gh or git against acme-corp repos",
+			tags: ["work", "github"],
+		} satisfies CredentialEntry);
+
+		for (const h of harness.handlers.get("session_start") ?? []) {
+			await h({ type: "session_start", reason: "startup" }, harness.ctx);
+		}
+		expect(harness.statuses.get("vault")).toContain("2 creds/2 desc");
+
+		const systemPromptOptions = {
+			cwd: tmp,
+			selectedTools: ["read", "vault_list"],
+			hiddenTools: [],
+			toolSnippets: {},
+			toolGuidelines: {},
+			promptGuidelines: [],
+			appendSystemPrompt: "",
+			sections: {} as Record<string, string>,
+			contextFiles: [],
+			skills: [],
+		};
+
+		for (const h of harness.handlers.get("before_agent_start") ?? []) {
+			await h(
+				{
+					type: "before_agent_start",
+					messageType: "user",
+					prompt: "hello",
+					systemPrompt: "",
+					systemPromptOptions,
+				},
+				harness.ctx,
+			);
+		}
+
+		const section = systemPromptOptions.sections.vault_credentials;
+		expect(section).toBeDefined();
+		expect(section).toContain("anthropic");
+		expect(section).toContain("Work Anthropic production key");
+		expect(section).toContain("Use for complex code architecture and reviews");
+		expect(section).toContain("github-work");
+		expect(section).toContain("Acme Corp GitHub PAT");
+		expect(section).not.toContain("sk-ant-super-secret");
+		expect(section).not.toContain("ghp_work_secret_token_987654");
+	});
+
+	it("supports vault_list, vault_describe, vault_exec (with env + redaction), and vault_use_provider", async () => {
+		const harness = createFakePiHarness();
+		await vaultExtension(harness.pi);
+
+		let api: any;
+		harness.pi.events.emit("credential-vault:get-api", (v: any) => {
+			api = v;
+		});
+
+		await api.getBackend().set("openrouter", {
+			type: "api_key",
+			key: "or-key-secret-value",
+			description: "OpenRouter budget key",
+		});
+
+		await api.getBackend().set("deploy-secret", {
+			type: "secret",
+			value: "my-super-secret-token-xyz",
+			envVar: "DEPLOY_TOKEN",
+		});
+
+		const describeTool = harness.tools.get("vault_describe")!;
+		const descRes = await describeTool.execute(
+			"call-1",
+			{
+				id: "deploy-secret",
+				description: "Staging deployment bearer token",
+				usageHint: "Use only for staging deploy verification",
+				tags: ["staging", "deploy"],
+			},
+			undefined,
+			undefined,
+			harness.ctx as any,
+		);
+		expect(descRes.structuredContent).toMatchObject({
+			updated: true,
+			credential: {
+				id: "deploy-secret",
+				description: "Staging deployment bearer token",
+				usageHint: "Use only for staging deploy verification",
+				envVar: "DEPLOY_TOKEN",
+				tags: ["staging", "deploy"],
+			},
+		});
+
+		const listTool = harness.tools.get("vault_list")!;
+		const listRes = await listTool.execute(
+			"call-2",
+			{ query: "staging" },
+			undefined,
+			undefined,
+			harness.ctx as any,
+		);
+		expect((listRes.structuredContent as any).credentials).toHaveLength(1);
+		expect(JSON.stringify(listRes)).not.toContain("my-super-secret-token-xyz");
+
+		const execTool = harness.tools.get("vault_exec")!;
+		const printCmd =
+			process.platform === "win32"
+				? 'Write-Output "TOKEN=$env:DEPLOY_TOKEN"'
+				: 'printf "TOKEN=%s\\n" "$DEPLOY_TOKEN"';
+		const execRes = await execTool.execute(
+			"call-3",
+			{
+				command: printCmd,
+				credentials: [{ id: "deploy-secret" }],
+			},
+			undefined,
+			undefined,
+			harness.ctx as any,
+		);
+		expect((execRes.structuredContent as any).exitCode).toBe(0);
+		expect((execRes.structuredContent as any).stdout).toContain(
+			"TOKEN=[REDACTED:deploy-secret]",
+		);
+		expect((execRes.structuredContent as any).stdout).not.toContain(
+			"my-super-secret-token-xyz",
+		);
+
+		const useProviderTool = harness.tools.get("vault_use_provider")!;
+		const useRes = await useProviderTool.execute(
+			"call-4",
+			{ provider: "openrouter" },
+			undefined,
+			undefined,
+			harness.ctx as any,
+		);
+		expect(useRes.structuredContent).toEqual({
+			switched: true,
+			provider: "openrouter",
+			modelId: "deepseek/deepseek-v4",
+		});
+		expect(harness.setModelMock).toHaveBeenCalledTimes(1);
+	});
+
+	it("handles /vault add, describe, inspect, show, verify, import --prune, and remove commands", async () => {
+		const harness = createFakePiHarness();
+		await vaultExtension(harness.pi);
+		const vaultCmd = harness.commands.get("vault")!;
+		expect(vaultCmd).toBeDefined();
+
+		await vaultCmd.handler(
+			'add github-work --type secret --env GITHUB_TOKEN --value ghp_cmd_secret --desc "Work GitHub PAT" --when "Use for acme-corp" --tags work,git',
+			harness.ctx,
+		);
+		expect(harness.notifications.at(-1)?.message).toContain('Stored "github-work"');
+
+		await vaultCmd.handler("inspect github-work", harness.ctx);
+		const inspectMsg = harness.notifications.at(-1)?.message ?? "";
+		expect(inspectMsg).toContain("Work GitHub PAT");
+		expect(inspectMsg).toContain("Use for acme-corp");
+		expect(inspectMsg).toContain("Default envVar: GITHUB_TOKEN");
+		expect(inspectMsg).not.toContain("ghp_cmd_secret");
+
+		await vaultCmd.handler(
+			'describe github-work --desc "Updated Work GitHub PAT"',
+			harness.ctx,
+		);
+		expect(harness.notifications.at(-1)?.message).toContain(
+			"Updated Work GitHub PAT",
+		);
+
+		await vaultCmd.handler("show", harness.ctx);
+		const showMsg = harness.notifications.at(-1)?.message ?? "";
+		expect(showMsg).toContain("github-work");
+		expect(showMsg).toContain("Updated Work GitHub PAT");
+
+		await vaultCmd.handler("verify", harness.ctx);
+		expect(harness.notifications.at(-1)?.message).toContain(
+			"1 (1 with descriptions)",
+		);
+
+		// Test import --prune from auth.json
+		writeFileSync(
+			join(agentDir, "auth.json"),
+			JSON.stringify({
+				openai: { type: "api_key", key: "sk-imported-from-auth" },
+			}),
+		);
+		await vaultCmd.handler("import --prune", harness.ctx);
+		expect(harness.notifications.at(-1)?.message).toContain(
+			"Imported 1 credential(s).",
+		);
+
+		await vaultCmd.handler("remove github-work", harness.ctx);
+		expect(harness.notifications.at(-1)?.message).toContain(
+			'Removed "github-work"',
+		);
+	});
+
+	it("supports session-scoped and persistent vault_exec approval plus /vault trust & untrust", async () => {
+		const harness = createFakePiHarness();
+		(harness.ctx as any).hasUI = true;
+		await vaultExtension(harness.pi);
+
+		const vaultCmd = harness.commands.get("vault")!;
+		await vaultCmd.handler(
+			'add api-token --type secret --env API_TOKEN --value tok-session-test --desc "Session test token"',
+			harness.ctx,
+		);
+
+		const execTool = harness.tools.get("vault_exec")!;
+		const printCmd =
+			process.platform === "win32"
+				? 'Write-Output "OK"'
+				: 'printf "OK\n"';
+
+		// 1. User selects "Allow for this session" -> prompts once, then skips subsequent calls in this session
+		harness.selectMock.mockResolvedValueOnce("Allow for this session");
+		await execTool.execute(
+			"exec-1",
+			{ command: printCmd, credentials: [{ id: "api-token" }] },
+			undefined,
+			undefined,
+			harness.ctx as any,
+		);
+		await execTool.execute(
+			"exec-2",
+			{ command: printCmd, credentials: [{ id: "api-token" }] },
+			undefined,
+			undefined,
+			harness.ctx as any,
+		);
+		expect(harness.selectMock).toHaveBeenCalledTimes(1);
+
+		// 2. /vault untrust clears session approval and restores prompt
+		await vaultCmd.handler("untrust api-token", harness.ctx);
+		harness.selectMock.mockResolvedValueOnce("Allow once");
+		await execTool.execute(
+			"exec-3",
+			{ command: printCmd, credentials: [{ id: "api-token" }] },
+			undefined,
+			undefined,
+			harness.ctx as any,
+		);
+		expect(harness.selectMock).toHaveBeenCalledTimes(2);
+
+		// 3. Selecting "Always allow (remember permanently)" persists to settings.json and skips prompts across reloads
+		harness.selectMock.mockResolvedValueOnce("Always allow (remember permanently)");
+		await execTool.execute(
+			"exec-4",
+			{ command: printCmd, credentials: [{ id: "api-token" }] },
+			undefined,
+			undefined,
+			harness.ctx as any,
+		);
+		expect(harness.selectMock).toHaveBeenCalledTimes(3);
+
+		// Reload extension fresh (new sessionApprovedExecIds set) -> still skips prompt!
+		const harnessReloaded = createFakePiHarness();
+		(harnessReloaded.ctx as any).hasUI = true;
+		await vaultExtension(harnessReloaded.pi);
+		const reloadedExec = harnessReloaded.tools.get("vault_exec")!;
+		await reloadedExec.execute(
+			"exec-5",
+			{ command: printCmd, credentials: [{ id: "api-token" }] },
+			undefined,
+			undefined,
+			harnessReloaded.ctx as any,
+		);
+		expect(harnessReloaded.selectMock).toHaveBeenCalledTimes(0);
+
+		// 4. Per-credential execPolicy: "ask" overrides global execApproval: "auto"
+		const reloadedCmd = harnessReloaded.commands.get("vault")!;
+		await reloadedCmd.handler("trust --mode auto", harnessReloaded.ctx);
+		const describeTool = harnessReloaded.tools.get("vault_describe")!;
+		await describeTool.execute(
+			"desc-ask",
+			{ id: "api-token", execPolicy: "ask" },
+			undefined,
+			undefined,
+			harnessReloaded.ctx as any,
+		);
+		harnessReloaded.selectMock.mockResolvedValueOnce("Deny");
+		await expect(
+			reloadedExec.execute(
+				"exec-6",
+				{ command: printCmd, credentials: [{ id: "api-token" }] },
+				undefined,
+				undefined,
+				harnessReloaded.ctx as any,
+			),
+		).rejects.toThrow("Command cancelled by user.");
+		expect(harnessReloaded.selectMock).toHaveBeenCalledTimes(1);
+	});
+});

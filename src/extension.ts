@@ -1,0 +1,238 @@
+/**
+ * Main extension wiring for pi-credential-vault.
+ *
+ * Lifecycle:
+ * 1. Create vault controller (loads config, instantiates backend)
+ * 2. Check backend availability and wrap managed providers synchronously before
+ *    initial model selection (async factory is awaited by Pi's loader)
+ * 3. Reconcile extension/models.json providers on session_start and update status
+ * 4. Inject non-secret credential summaries + descriptions on before_agent_start
+ *    so Pi knows what credentials exist and when to use each one
+ * 5. Register /vault command family and vault_* agent tools
+ * 6. Expose VaultExtensionApi via EventBus
+ */
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { registerVaultCommand } from "./commands/vault-command.js";
+import { createVaultController } from "./config/controller.js";
+import { formatCredentialPromptSection } from "./entries.js";
+import {
+	overrideManagedProvidersAtStartup,
+	reconcileProvidersFromRegistry,
+} from "./providers/override.js";
+import { listCredentialSummaries } from "./services/vault-service.js";
+import { registerVaultTools } from "./tools/vault-tools.js";
+import type { VaultExtensionApi } from "./types.js";
+
+export default async function vaultExtension(pi: ExtensionAPI): Promise<void> {
+	const controller = createVaultController();
+	const overriddenSet = new Set<string>();
+	const sessionApprovedExecIds = new Set<string>();
+	let lastContext: ExtensionContext | undefined;
+
+	function getOverriddenProviders(): readonly string[] {
+		return [...overriddenSet];
+	}
+
+	async function refreshStatusAndProviders(
+		ctx: ExtensionContext,
+		syncRegistry: boolean = false,
+	): Promise<void> {
+		const config = controller.getConfig();
+		const status = await controller.getBackendStatus();
+		let registryChanged = false;
+
+		if (config.backend === "passthrough" || !status.available) {
+			if (overriddenSet.size > 0) {
+				for (const id of overriddenSet) {
+					pi.unregisterProvider(id);
+				}
+				overriddenSet.clear();
+				registryChanged = true;
+			}
+		}
+
+		if (status.available) {
+			if (config.backend !== "passthrough") {
+				if (overriddenSet.size === 0) {
+					const initial = await overrideManagedProvidersAtStartup(pi, controller);
+					for (const id of initial) {
+						overriddenSet.add(id);
+						registryChanged = true;
+					}
+				}
+
+				const reconciled = await reconcileProvidersFromRegistry(
+					pi,
+					controller,
+					ctx.modelRegistry,
+					overriddenSet,
+				);
+				for (const id of reconciled) {
+					overriddenSet.add(id);
+					registryChanged = true;
+				}
+			}
+
+			if (syncRegistry || registryChanged) {
+				await ctx.modelRegistry.refresh({ allowNetwork: false });
+			}
+
+			const backend = controller.getBackend();
+			const stored = await backend.list();
+			const entries = await Promise.all(stored.map((id) => backend.get(id)));
+			const describedCount = entries.filter((entry) =>
+				Boolean(entry?.description),
+			).length;
+
+			ctx.ui.setStatus(
+				"vault",
+				`vault: ${config.backend} (${stored.length} creds/${describedCount} desc, ${overriddenSet.size} providers)`,
+			);
+		} else {
+			if (syncRegistry || registryChanged) {
+				await ctx.modelRegistry.refresh({ allowNetwork: false });
+			}
+			ctx.ui.setStatus(
+				"vault",
+				`vault: ${config.backend} [unavailable]`,
+			);
+		}
+	}
+
+	// -----------------------------------------------------------------------
+	// Startup provider overrides (awaited by Pi before initial model selection)
+	// -----------------------------------------------------------------------
+
+	const startupStatus = await controller.getBackendStatus();
+	if (startupStatus.available) {
+		const startupOverridden = await overrideManagedProvidersAtStartup(
+			pi,
+			controller,
+		);
+		for (const id of startupOverridden) {
+			overriddenSet.add(id);
+		}
+	}
+
+	// -----------------------------------------------------------------------
+	// Commands & Agent Tools
+	// -----------------------------------------------------------------------
+
+	registerVaultCommand(
+		pi,
+		controller,
+		getOverriddenProviders,
+		async (ctx) => {
+			await refreshStatusAndProviders(ctx, true);
+		},
+		sessionApprovedExecIds,
+	);
+
+	registerVaultTools(pi, controller, {
+		sessionApprovedExecIds,
+		onCredentialMutated: async () => {
+			if (lastContext) {
+				await refreshStatusAndProviders(lastContext, true);
+			}
+		},
+	});
+
+	// -----------------------------------------------------------------------
+	// Prompt injection (tell Pi which credentials exist & when to use them)
+	// -----------------------------------------------------------------------
+
+	pi.on("before_agent_start", async (event, ctx) => {
+		const config = controller.getConfig();
+		if (config.injectPromptContext === false) {
+			delete event.systemPromptOptions.sections.vault_credentials;
+			return;
+		}
+
+		const status = await controller.getBackendStatus();
+		if (!status.available) {
+			delete event.systemPromptOptions.sections.vault_credentials;
+			return;
+		}
+
+		const summaries = await listCredentialSummaries(controller.getBackend(), {
+			modelRegistry: ctx.modelRegistry,
+			isProviderManaged: (id) => controller.isProviderManaged(id),
+		});
+
+		const sectionText = formatCredentialPromptSection(summaries);
+		if (sectionText) {
+			event.systemPromptOptions.sections.vault_credentials = sectionText;
+		} else {
+			delete event.systemPromptOptions.sections.vault_credentials;
+		}
+	});
+
+	// -----------------------------------------------------------------------
+	// Session lifecycle
+	// -----------------------------------------------------------------------
+
+	pi.on("session_start", async (event, ctx) => {
+		if (event.reason === "new" || event.reason === "reload") {
+			sessionApprovedExecIds.clear();
+		}
+		lastContext = ctx;
+		const status = await controller.getBackendStatus();
+		await refreshStatusAndProviders(ctx);
+
+		if (!status.available) {
+			ctx.ui.notify(
+				`Credential vault backend "${controller.getConfig().backend}" is not available. Using native auth.json fallback. Run /vault verify for details.`,
+				"warning",
+			);
+		}
+	});
+
+	// Note: Pi 1.6 fires session_start for startup, reload, new, resume, and fork.
+
+	pi.on("session_shutdown", (event) => {
+		// On /reload, ModelRuntime stays alive while extensions reload. Unregister
+		// vault-wrapped providers so the reloaded extension starts cleanly without
+		// stale wrappers.
+		if (event.reason === "reload") {
+			for (const id of overriddenSet) {
+				pi.unregisterProvider(id);
+			}
+			overriddenSet.clear();
+		}
+		lastContext = undefined;
+	});
+
+	// -----------------------------------------------------------------------
+	// Inter-extension API
+	// -----------------------------------------------------------------------
+
+	const api: VaultExtensionApi = {
+		getBackend() {
+			return controller.getBackend();
+		},
+		getConfig() {
+			return controller.getConfig();
+		},
+		async listCredentialSummaries() {
+			return listCredentialSummaries(controller.getBackend(), {
+				modelRegistry: lastContext?.modelRegistry,
+				isProviderManaged: (id) => controller.isProviderManaged(id),
+			});
+		},
+	};
+
+	pi.events.on("credential-vault:get-api", (callback: unknown) => {
+		if (typeof callback === "function") {
+			(callback as (api: VaultExtensionApi) => void)(api);
+		}
+	});
+
+	pi.events.on("credential-vault:register-backend", (_data: unknown) => {
+		if (lastContext) {
+			lastContext.ui.notify(
+				"Backend plugin registration is not yet supported.",
+				"info",
+			);
+		}
+	});
+}

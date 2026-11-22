@@ -1,0 +1,121 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const keychainStore = new Map<string, string>();
+
+vi.mock("cross-keychain", () => ({
+	getPassword: vi.fn(
+		async (_service: string, account: string): Promise<string | null> => {
+			return keychainStore.get(account) ?? null;
+		},
+	),
+	setPassword: vi.fn(
+		async (
+			_service: string,
+			account: string,
+			password: string,
+		): Promise<void> => {
+			keychainStore.set(account, password);
+		},
+	),
+	deletePassword: vi.fn(
+		async (_service: string, account: string): Promise<void> => {
+			keychainStore.delete(account);
+		},
+	),
+}));
+
+const { KeychainBackend } = await import("../backends/keychain-backend.js");
+
+describe("KeychainBackend", () => {
+	let backend: InstanceType<typeof KeychainBackend>;
+
+	beforeEach(() => {
+		keychainStore.clear();
+		backend = new KeychainBackend({ service: "test-vault" });
+	});
+
+	describe("check", () => {
+		it("reports available when keychain is accessible", async () => {
+			const status = await backend.check();
+			expect(status.available).toBe(true);
+		});
+	});
+
+	describe("CRUD operations", () => {
+		it("returns undefined for missing entry", async () => {
+			expect(await backend.get("nonexistent")).toBeUndefined();
+		});
+
+		it("stores and retrieves an api_key entry with metadata", async () => {
+			await backend.set("test", {
+				type: "api_key",
+				key: "sk-secret",
+				description: "Test API key",
+				usageHint: "Use for tests",
+			});
+			const entry = await backend.get("test");
+			expect(entry).toMatchObject({
+				type: "api_key",
+				key: "sk-secret",
+				description: "Test API key",
+				usageHint: "Use for tests",
+			});
+		});
+
+		it("stores and retrieves a secret entry", async () => {
+			await backend.set("npm-token", {
+				type: "secret",
+				value: "npm_1234",
+				envVar: "NPM_TOKEN",
+				description: "npm publish token",
+			});
+			const entry = await backend.get("npm-token");
+			expect(entry).toMatchObject({
+				type: "secret",
+				value: "npm_1234",
+				envVar: "NPM_TOKEN",
+				description: "npm publish token",
+			});
+		});
+
+		it("preserves metadata when overwriting key", async () => {
+			await backend.set("test", {
+				type: "api_key",
+				key: "old",
+				description: "Primary account",
+			});
+			await backend.set("test", { type: "api_key", key: "new" });
+			const entry = await backend.get("test");
+			expect(entry).toMatchObject({
+				type: "api_key",
+				key: "new",
+				description: "Primary account",
+			});
+		});
+
+		it("removes entries", async () => {
+			await backend.set("test", { type: "api_key", key: "val" });
+			await backend.remove("test");
+			expect(await backend.get("test")).toBeUndefined();
+		});
+	});
+
+	describe("index management", () => {
+		it("lists stored IDs without duplicates", async () => {
+			await backend.set("a", { type: "api_key", key: "1" });
+			await backend.set("b", { type: "api_key", key: "2" });
+			await backend.set("a", { type: "api_key", key: "3" });
+
+			const list = await backend.list();
+			expect(list).toEqual(["a", "b"]);
+		});
+
+		it("removes ID from index on remove", async () => {
+			await backend.set("a", { type: "api_key", key: "1" });
+			await backend.set("b", { type: "api_key", key: "2" });
+
+			await backend.remove("a");
+			expect(await backend.list()).toEqual(["b"]);
+		});
+	});
+});
