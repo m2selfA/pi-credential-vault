@@ -79,6 +79,14 @@ Settings live under the `pi-credential-vault` key in `~/.pi/agent/settings.json`
 | `age.recipients` | `string[]` | `[]` | Additional age recipients |
 | `keychain.service` | `string` | `"pi-credential-vault"` | OS keychain service name |
 
+## Provider ownership
+
+Native providers may publish the shared `pi.provider-contracts.v1` contract. A provider with `transport: "exclusive"` owns its stream and lifecycle state. The vault skips startup wrappers and registry reconciliation for that provider ID, which keeps third-party transports intact. `excludeProviders` remains available for providers that do not publish the contract.
+
+The contract has two parts. A publisher announces the provider ID before registration and marks the provider object. `transport: "exclusive"` means that the owner controls stream and lifecycle state. The publisher retracts the contract on reload or shutdown. A provider with the same ID and a different owner is a conflict. The vault skips exclusive providers in startup, custom-provider, and registry-reconcile paths. On shutdown it unregisters only provider objects marked as vault wrappers.
+
+The vault currently supplies credentials through its own provider wrapper. A transport owner that wants vault-backed credentials must expose an auth composition hook before the vault can attach a resolver. `openai-codex` currently keeps native Pi OAuth, so add `openai-codex` to `excludeProviders` when its credential must remain in Pi's native auth store.
+
 ## Commands
 
 | Command | Behavior |

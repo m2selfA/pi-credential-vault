@@ -2,14 +2,23 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OAuthAuth, Provider } from "@earendil-works/pi-ai";
-import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { ModelRuntime, type ExtensionAPI, type ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgeBackend, generateAgeIdentity } from "../backends/age-backend.js";
 import type { VaultController } from "../config/controller.js";
 import {
 	createCustomProviderShell,
+	overrideManagedProvidersAtStartup,
+	pruneOverriddenProvidersOwnedByOtherProviders,
+	reconcileProvidersFromRegistry,
+	releaseVaultOwnedProviders,
 	wrapProviderWithVault,
 } from "../providers/override.js";
+import {
+	announceProviderContract,
+	isExclusiveProvider,
+	markProviderWithContract,
+} from "../providers/provider-contract.js";
 
 describe("Pi 1.6 native Provider vault integration", () => {
 	let tmp: string;
@@ -160,6 +169,184 @@ describe("Pi 1.6 native Provider vault integration", () => {
 			usageHint: "Use for large repository refactors",
 			tags: ["work"],
 		});
+	});
+
+	it("does not register a provider with an exclusive transport contract", async () => {
+		const managedController = {
+			...controller,
+			isProviderManaged: (providerId: string) => providerId === "openai-codex",
+		};
+		announceProviderContract({
+			version: 1,
+			providerId: "openai-codex",
+			owner: "pi-codex",
+			transport: "exclusive",
+			credentialResolution: "native",
+		});
+
+		const registerProvider = vi.fn();
+		const pi = { registerProvider } as unknown as ExtensionAPI;
+		const overridden = await overrideManagedProvidersAtStartup(
+			pi,
+			managedController,
+		);
+
+		expect(overridden).toEqual([]);
+		expect(registerProvider).not.toHaveBeenCalled();
+	});
+
+	it("recognizes exclusive ownership for any provider ID", () => {
+		announceProviderContract({
+			version: 1,
+			providerId: "fixture-exclusive",
+			owner: "fixture-owner",
+			transport: "exclusive",
+			credentialResolution: "native",
+		});
+
+		expect(isExclusiveProvider("fixture-exclusive")).toBe(true);
+		expect(isExclusiveProvider("another-provider")).toBe(false);
+	});
+
+	it("keeps an exclusive provider during registry reconciliation", async () => {
+		await backend.set("openai-codex", {
+			type: "api_key",
+			key: "fixture-token",
+		});
+		const provider = markProviderWithContract(
+			{
+				id: "openai-codex",
+				name: "Fixture Codex",
+				auth: {},
+				getModels: () => [],
+				stream: () => {
+					throw new Error("not called");
+				},
+				streamSimple: () => {
+					throw new Error("not called");
+				},
+			},
+			{
+				version: 1,
+				providerId: "openai-codex",
+				owner: "pi-codex",
+				transport: "exclusive",
+				credentialResolution: "native",
+			},
+		);
+		const modelRegistry = {
+			getRegisteredProviderIds: () => ["openai-codex"],
+			getProvider: (providerId: string) =>
+				providerId === "openai-codex" ? provider : undefined,
+		} as unknown as ModelRegistry;
+		const registerProvider = vi.fn();
+		const pi = { registerProvider } as unknown as ExtensionAPI;
+
+		const reconciled = await reconcileProvidersFromRegistry(
+			pi,
+			controller,
+			modelRegistry,
+			new Set(),
+		);
+
+		expect(reconciled).toEqual([]);
+		expect(registerProvider).not.toHaveBeenCalled();
+	});
+
+	it("drops stale vault ownership after an exclusive provider takes over", () => {
+		const provider = markProviderWithContract(
+			{
+				id: "openai-codex",
+				name: "Fixture Codex",
+				auth: {},
+				getModels: () => [],
+				stream: () => {
+					throw new Error("not called");
+				},
+				streamSimple: () => {
+					throw new Error("not called");
+				},
+			},
+			{
+				version: 1,
+				providerId: "openai-codex",
+				owner: "pi-codex",
+				transport: "exclusive",
+				credentialResolution: "native",
+			},
+		);
+		const overridden = new Set(["openai-codex"]);
+
+		pruneOverriddenProvidersOwnedByOtherProviders(
+			{
+				getRegisteredNativeProvider: () => provider,
+			},
+			overridden,
+		);
+
+		expect(overridden).toEqual(new Set());
+	});
+
+	it("unregisters only a vault-owned wrapper during backend shutdown", () => {
+		const baseProvider: Provider = {
+			id: "fixture-provider",
+			name: "Fixture Provider",
+			auth: {},
+			getModels: () => [],
+			stream: () => {
+				throw new Error("not called");
+			},
+			streamSimple: () => {
+				throw new Error("not called");
+			},
+		};
+		const wrapper = wrapProviderWithVault(baseProvider, controller);
+		const overridden = new Set(["fixture-provider"]);
+		const unregisterProvider = vi.fn();
+
+		releaseVaultOwnedProviders(
+			{ unregisterProvider },
+			{ getRegisteredNativeProvider: () => wrapper },
+			overridden,
+		);
+
+		expect(unregisterProvider).toHaveBeenCalledWith("fixture-provider");
+		expect(overridden).toEqual(new Set());
+	});
+
+	it("does not unregister a provider after another owner replaces the vault wrapper", () => {
+		const currentProvider = markProviderWithContract(
+			{
+				id: "openai-codex",
+				name: "Fixture Codex",
+				auth: {},
+				getModels: () => [],
+				stream: () => {
+					throw new Error("not called");
+				},
+				streamSimple: () => {
+					throw new Error("not called");
+				},
+			},
+			{
+				version: 1,
+				providerId: "openai-codex",
+				owner: "pi-codex",
+				transport: "exclusive",
+				credentialResolution: "native",
+			},
+		);
+		const overridden = new Set(["openai-codex"]);
+		const unregisterProvider = vi.fn();
+
+		releaseVaultOwnedProviders(
+			{ unregisterProvider },
+			{ getRegisteredNativeProvider: () => currentProvider },
+			overridden,
+		);
+
+		expect(unregisterProvider).not.toHaveBeenCalled();
+		expect(overridden).toEqual(new Set());
 	});
 
 	it("supports custom models.json providers with vault override and models.json fallback", async () => {

@@ -30,6 +30,7 @@ import {
 	getBuiltinProvidersList,
 	readModelsJsonProviderIds,
 } from "./mirror.js";
+import { isExclusiveProvider } from "./provider-contract.js";
 import {
 	oauthCredentialToEntry,
 	oauthEntryToCredential,
@@ -218,10 +219,47 @@ function createVaultApiKeyAuth(
 /**
  * Wrap a native Provider so its auth resolves through the vault backend first.
  */
+export function pruneOverriddenProvidersOwnedByOtherProviders(
+	modelRegistry: Partial<Pick<ModelRegistry, "getRegisteredNativeProvider">>,
+	overridden: Set<string>,
+): void {
+	if (!modelRegistry.getRegisteredNativeProvider) return;
+
+	for (const providerId of overridden) {
+		const current = modelRegistry.getRegisteredNativeProvider(providerId);
+		if (current && isExclusiveProvider(providerId, current)) {
+			overridden.delete(providerId);
+		}
+	}
+}
+
+export function releaseVaultOwnedProviders(
+	pi: Pick<ExtensionAPI, "unregisterProvider">,
+	modelRegistry: Partial<Pick<ModelRegistry, "getRegisteredNativeProvider">>,
+	overridden: Set<string>,
+): boolean {
+	const getRegisteredNativeProvider = modelRegistry.getRegisteredNativeProvider;
+	if (!getRegisteredNativeProvider) return false;
+
+	let changed = false;
+	for (const providerId of overridden) {
+		const current = getRegisteredNativeProvider(providerId);
+		if (current && isWrappedProvider(current)) {
+			pi.unregisterProvider(providerId);
+			changed = true;
+		}
+		overridden.delete(providerId);
+	}
+	return changed;
+}
+
 export function wrapProviderWithVault(
 	base: Provider,
 	controller: VaultController,
 ): Provider {
+	if (isExclusiveProvider(base.id, base)) {
+		return base;
+	}
 	if (isWrappedProvider(base)) {
 		return base;
 	}
@@ -322,6 +360,9 @@ export async function overrideManagedProvidersAtStartup(
 		if (!controller.isProviderManaged(provider.id)) {
 			continue;
 		}
+		if (isExclusiveProvider(provider.id)) {
+			continue;
+		}
 		pi.registerProvider(wrapProviderWithVault(provider, controller));
 		overridden.push(provider.id);
 		overriddenSet.add(provider.id);
@@ -339,6 +380,9 @@ export async function overrideManagedProvidersAtStartup(
 
 	for (const id of storedIds) {
 		if (overriddenSet.has(id) || !controller.isProviderManaged(id)) {
+			continue;
+		}
+		if (isExclusiveProvider(id)) {
 			continue;
 		}
 		if (!modelsJsonIds.has(id)) {
@@ -401,7 +445,7 @@ export async function reconcileProvidersFromRegistry(
 		}
 
 		const existing = modelRegistry.getProvider(id);
-		if (!existing) {
+		if (!existing || isExclusiveProvider(id, existing)) {
 			continue;
 		}
 

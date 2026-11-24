@@ -17,7 +17,9 @@ import { createVaultController } from "./config/controller.js";
 import { formatCredentialPromptSection } from "./entries.js";
 import {
 	overrideManagedProvidersAtStartup,
+	pruneOverriddenProvidersOwnedByOtherProviders,
 	reconcileProvidersFromRegistry,
+	releaseVaultOwnedProviders,
 } from "./providers/override.js";
 import { listCredentialSummaries } from "./services/vault-service.js";
 import { registerVaultTools } from "./tools/vault-tools.js";
@@ -39,15 +41,19 @@ export default async function vaultExtension(pi: ExtensionAPI): Promise<void> {
 	): Promise<void> {
 		const config = controller.getConfig();
 		const status = await controller.getBackendStatus();
+		pruneOverriddenProvidersOwnedByOtherProviders(
+			ctx.modelRegistry,
+			overriddenSet,
+		);
 		let registryChanged = false;
 
 		if (config.backend === "passthrough" || !status.available) {
 			if (overriddenSet.size > 0) {
-				for (const id of overriddenSet) {
-					pi.unregisterProvider(id);
-				}
-				overriddenSet.clear();
-				registryChanged = true;
+				registryChanged = releaseVaultOwnedProviders(
+					pi,
+					ctx.modelRegistry,
+					overriddenSet,
+				);
 			}
 		}
 
@@ -194,10 +200,15 @@ export default async function vaultExtension(pi: ExtensionAPI): Promise<void> {
 		// vault-wrapped providers so the reloaded extension starts cleanly without
 		// stale wrappers.
 		if (event.reason === "reload") {
-			for (const id of overriddenSet) {
-				pi.unregisterProvider(id);
+			if (lastContext) {
+				releaseVaultOwnedProviders(
+					pi,
+					lastContext.modelRegistry,
+					overriddenSet,
+				);
+			} else {
+				overriddenSet.clear();
 			}
-			overriddenSet.clear();
 		}
 		lastContext = undefined;
 	});
