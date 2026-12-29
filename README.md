@@ -16,7 +16,7 @@ Managed credential vault extension for [Pi](https://pi.dev) with built-in `age`,
   - Wraps managed built-in providers and custom `models.json` providers via `pi.registerProvider(provider)`, preserving chat/image/classifier models, `models.json` overrides, headers, and OAuth refresh.
   - Resolves credentials from the vault even when `auth.json` has been pruned.
 - **Agent tools**:
-  - `vault_list` — filter `source` by `all` (default), `vault`, `ephemeral` or `external`. The persistent backend's `available` field does not indicate whether temporary or external references exist.
+  - `vault_list` — filter `source` by `all` (default), `vault`, `ephemeral` or `external`. `available` describes the persistent backend only: `true` or `false` for `all`/`vault`, `null` (not checked) for `ephemeral`/`external`. Those two scoped queries skip persistent storage entirely. Session startup and optional prompt metadata injection perform their own checks.
   - `vault_ask` / `vault_forget` — collect secrets in a masked Pi terminal component; return or revoke temporary `tmp:` IDs.
   - `vault_save` — offer to copy one active temporary secret into `age` or `keychain` with explicit user approval. Never accepts the value itself.
   - `vault_grant` / `vault_revoke` — grant or revoke short-lived access to configured `ext:` locators. A grant is not approval to run a command.

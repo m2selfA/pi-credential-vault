@@ -272,6 +272,18 @@ if (mode === "--pty") {
 		must(!hasSensitiveText(JSON.stringify(saved)) && !readFileSync(vaultPath).includes(toSave) && keys().length===1 && originalKeys.includes(keys()[0]),"SAVE_SEALED");
 		must((await call("vault_save",{...proposal,id:"tmp:probe"})).isError && savePrompts===2 && keys().length===1,"NO_OVERWRITE");
 		step("SAVED");
+		// All three sources now have known entries. An empty catalog is not a pass.
+		const checkList = async (params, available, expected) => {
+			const response = await call("vault_list", params);
+			const data = response.result?.structuredContent;
+			must(!response.isError && data?.available === available && !hasSensitiveText(JSON.stringify(response)) &&
+				data.credentials.map(row => row.id).sort().join(",") === expected, "SCOPED_LIST");
+		};
+		await checkList({source:"ephemeral"}, null, "tmp:probe");
+		await checkList({source:"external"}, null, "ext:otp,ext:service");
+		await checkList({source:"vault"}, true, "stored");
+		await checkList({}, true, "ext:otp,ext:service,stored,tmp:probe");
+		step("SCOPED_LIST");
 		const revoke = await call("vault_forget",{ids:["tmp:probe"]});
 		must(!revoke.isError && !readdirSync(join(agentDir,"pi-vault","ephemeral-keys")).length,"KEY_DELETE");
 		received = false;
@@ -283,7 +295,7 @@ if (mode === "--pty") {
 		await session.reload({beforeSessionStart:async()=>step("REOPENING")});
 		const list = await call("vault_list",{source:"all"});
 		const records = list.result.structuredContent?.credentials ?? [];
-		must(!list.isError && !hasSensitiveText(JSON.stringify(list)) && records.some(r=>r.id==="stored" && r.source==="vault" && r.execPolicy==="ask") && !records.some(r=>r.source==="ephemeral"),"PERSISTENT_LIST");
+		must(!list.isError && list.result.structuredContent.available === true && !hasSensitiveText(JSON.stringify(list)) && records.some(r=>r.id==="stored" && r.source==="vault" && r.execPolicy==="ask") && !records.some(r=>r.source==="ephemeral"),"PERSISTENT_LIST");
 		writeFileSync(join(cwd,"stored.cjs"),`const v=require('node:fs').readFileSync(0,'utf8');if(v!==${JSON.stringify(toSave)}) process.exit(16);process.stdout.write(v);`);
 		const load = id => call("vault_exec",{command:"node stored.cjs",stdinCredential:id});
 		must((await load("tmp:persist")).isError && (await load("tmp:probe")).isError,"RELOAD_REVOKED");

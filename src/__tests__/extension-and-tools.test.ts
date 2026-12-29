@@ -8,6 +8,7 @@ import type {
 	RegisteredCommand,
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { Value } from "typebox/value";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgeBackend, generateAgeIdentity } from "../backends/age-backend.js";
 import type { CredentialEntry } from "../types.js";
@@ -268,6 +269,56 @@ describe("vaultExtension tools, prompt injection, and commands", () => {
 		expect(section).toContain("Acme Corp GitHub PAT");
 		expect(section).not.toContain("sk-ant-super-secret");
 		expect(section).not.toContain("ghp_work_secret_token_987654");
+	});
+
+	it.each(["ephemeral", "external"])("vault_list scoped to %s does not check or decrypt the stored vault", async (source) => {
+		const h = createFakePiHarness();
+		await new AgeBackend({ vaultPath, identityPath }).set("persisted", { type: "secret", value: "synthetic-persisted-value" });
+		await vaultExtension(h.pi);
+		const list = (params: { source?: string }) => h.tools.get("vault_list")!.execute("scope", params, undefined, undefined, h.ctx);
+		const { Decrypter } = await import("age-encryption");
+		const decrypt = vi.spyOn(Decrypter.prototype, "decrypt");
+		const check = vi.spyOn(AgeBackend.prototype, "check");
+		try {
+			// The same fixture and spy must observe a genuine persistent read.
+			const control = await list({ source: "vault" });
+			expect(control.structuredContent).toMatchObject({ available: true, credentials: [{ id: "persisted", source: "vault" }] });
+			expect(check).toHaveBeenCalled();
+			expect(decrypt).toHaveBeenCalled();
+			check.mockClear();
+			decrypt.mockClear();
+
+			const scoped = await list({ source });
+			expect({ checks: check.mock.calls.length, decrypts: decrypt.mock.calls.length }).toEqual({ checks: 0, decrypts: 0 });
+			expect(scoped.structuredContent).toMatchObject({
+				backend: "age", available: null,
+				credentials: source === "external" ? [{ id: "ext:team", source: "external" }] : [],
+			});
+		} finally {
+			check.mockRestore();
+			decrypt.mockRestore();
+		}
+	});
+
+	it("vault_list distinguishes unchecked, healthy and unreadable storage in the public schema", async () => {
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		const tool = h.tools.get("vault_list")!;
+		const list = async (params: { source?: string }, available: boolean | null) => {
+			const result = await tool.execute("status", params, undefined, undefined, h.ctx);
+			expect(Value.Check(tool.outputSchema!, result.structuredContent)).toBe(true);
+			expect(result.structuredContent).toMatchObject({ backend: "age", available });
+			return result.structuredContent;
+		};
+		await list({}, true);
+		writeFileSync(vaultPath, "invalid synthetic vault");
+		const external = { credentials: [{ id: "ext:team", source: "external" }] };
+		expect(await list({ source: "ephemeral" }, null)).toMatchObject({ credentials: [] });
+		expect(await list({ source: "external" }, null)).toMatchObject(external);
+		expect(await list({ source: "vault" }, false)).toMatchObject({ credentials: [] });
+		expect(await list({ source: "all" }, false)).toMatchObject(external);
+		expect(await list({}, false)).toMatchObject(external);
+		expect(readFileSync(vaultPath, "utf8")).toBe("invalid synthetic vault");
 	});
 
 	it("supports vault_list, vault_describe, vault_exec (with env + redaction), and vault_use_provider", async () => {

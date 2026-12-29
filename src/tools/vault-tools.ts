@@ -154,7 +154,9 @@ const CredentialSummaryOutputSchema = Type.Object({
 
 const VaultListOutputSchema = Type.Object({
 	backend: Type.String(),
-	available: Type.Boolean(),
+	available: Type.Union([Type.Boolean(), Type.Null()], {
+		description: "Persistent backend availability, or null if this source does not check it.",
+	}),
 	credentials: Type.Array(CredentialSummaryOutputSchema),
 });
 
@@ -205,7 +207,7 @@ export function registerVaultTools(
 		name: "vault_list",
 		label: "Vault List",
 		description:
-			"List metadata from the vault, current tmp: entries and configured ext: locators. Use source=all, vault, ephemeral or external. Never returns secret values.",
+			"List metadata from the vault, current tmp: entries and configured ext: locators. Use source=all, vault, ephemeral or external. Only all and vault check the persistent backend. Never returns secret values.",
 		promptSnippet:
 			"List vault credentials and their descriptions/usage hints to decide which credential or provider fits the task",
 		promptGuidelines: [
@@ -219,9 +221,10 @@ export function registerVaultTools(
 			openWorldHint: false,
 		},
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const status = await controller.getBackendStatus();
 			const source = params.source ?? "all";
-			const stored = !status.available || (source !== "vault" && source !== "all") ? [] : await listCredentialSummaries(controller.getBackend(), {
+			// A backend health check can decrypt the age vault or prompt the OS keychain.
+			const status = source === "vault" || source === "all" ? await controller.getBackendStatus() : null;
+			const stored = !status?.available ? [] : await listCredentialSummaries(controller.getBackend(), {
 				modelRegistry: ctx.modelRegistry,
 				isProviderManaged: (id) => controller.isProviderManaged(id),
 				isExecTrusted: (id) => controller.isExecCredentialTrusted(id),
@@ -236,7 +239,7 @@ export function registerVaultTools(
 
 			const payload = {
 				backend: controller.getConfig().backend,
-				available: status.available,
+				available: status?.available ?? null,
 				credentials: summaries.map((s) => ({
 					source: s.source,
 					...("locator" in s ? {locator:s.locator,granted:s.granted} : {}),

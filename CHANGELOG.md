@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `vault_list` no longer checks or decrypts persistent storage when listing only `ephemeral` or `external` entries. For these queries `available` is now `null` (unchecked). Default, `all` and `vault` retain their boolean status.
+
 - Require a Pi terminal for pending approvals. Invalidate stale branch decisions, recheck commands and settings, and defer trust writes until credentials have been revalidated. `untrust --all` also clears entry-level `auto`.
 - Add masked `vault_ask`, `vault_forget`, `/vault forget`, protected per-branch recovery and optional `vault_exec.stdinCredential` (UTF-8 + EOF). `/vault add` uses masked interactive entry.
 - Add `vault_save` with explicit persistent-store approval, cooperative write locks, no-overwrite checks and read-back. Preserve native registry method binding when reloading.
