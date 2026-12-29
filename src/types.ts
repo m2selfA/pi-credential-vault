@@ -109,6 +109,9 @@ export interface CredentialBackend {
 	/** Store a credential entry by ID / provider ID. */
 	set(id: string, entry: CredentialEntry): Promise<void>;
 
+	/** Create without replacing an existing entry and verify persistence. */
+	createIfAbsent?(id: string, entry: CredentialEntry): Promise<boolean>;
+
 	/** Remove a credential entry by ID / provider ID. */
 	remove(id: string): Promise<void>;
 
@@ -149,6 +152,9 @@ export interface VaultConfig {
 	readonly backend: BackendType;
 	/** Temporary credential lifetime, minutes (1..1440). */
 	readonly ephemeralLifetimeMinutes?: number;
+	readonly enablePlaceholderSubstitution?: boolean;
+	/** Exact non-shell tool names, empty by default. */
+	readonly referenceTools?: readonly string[];
 
 	/**
 	 * Which providers to manage.

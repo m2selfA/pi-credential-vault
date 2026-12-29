@@ -27,6 +27,12 @@ vi.mock("cross-keychain", () => ({
 const { KeychainBackend } = await import("../backends/keychain-backend.js");
 
 describe("KeychainBackend", () => {
+	it("serializes concurrent create without overwriting an existing keychain record",async () => {
+		const backend = new KeychainBackend();
+		const requests = ["first","second"].map(value => backend.createIfAbsent("unique",{type:"secret",value}));
+		expect(await Promise.all(requests)).toEqual([true,false]);
+		expect(await backend.get("unique")).toMatchObject({value:"first"});
+	});
 	let backend: InstanceType<typeof KeychainBackend>;
 
 	beforeEach(() => {

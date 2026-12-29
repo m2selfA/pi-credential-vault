@@ -182,6 +182,7 @@ beforeEach(async () => {
 					managedProviders: "all",
 					excludeProviders: ["openai-codex"],
 					injectPromptContext: true,
+					referenceTools: ["test_http", "bash"],
 					age: {
 						identityPath,
 						vaultPath,
@@ -492,6 +493,66 @@ describe("vaultExtension tools, prompt injection, and commands", () => {
 		expect(custom).toHaveBeenCalledTimes(1);
 		expect(input).not.toHaveBeenCalled();
 		expect(JSON.stringify(h.notifications)).not.toContain("synthetic-masked");
+	});
+
+	it("approved references expand once, keep escapes literal, and redact a nested tool result", async () => {
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		await h.commands.get("vault")!.handler("add ref --type secret --value synthetic-ref-772",h.ctx);
+		Object.assign(h.ctx,{mode:"tui",hasUI:true});
+		const input = {headers:[{token:"Bearer {{vault:ref}}"}],literal:"\\{{vault:ref}}"};
+		const call = h.handlers.get("tool_call")![0]!;
+		expect(await call({toolName:"test_http",input},h.ctx)).toBeUndefined();
+		expect(input).toEqual({headers:[{token:"Bearer synthetic-ref-772"}],literal:"{{vault:ref}}"});
+		expect(h.selectMock).toHaveBeenCalledOnce();
+		expect(h.selectMock.mock.calls[0]?.[0]).toContain("test_http");
+		expect(h.selectMock.mock.calls[0]?.[0]).not.toContain("synthetic-ref-772");
+		const result = await h.handlers.get("tool_result")![0]!({toolName:"test_http",content:[{type:"text",text:"synthetic-ref-772"}],details:input,structuredContent:input},h.ctx);
+		expect(JSON.stringify(result)).not.toContain("synthetic-ref-772");
+	});
+
+	it("reference substitution blocks shell, non-allowlisted, denied, invalid, expired and non-TUI calls before mutation",async () => {
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		await h.commands.get("vault")!.handler("add ref --type secret --value synthetic-ref-772",h.ctx);
+		const call = h.handlers.get("tool_call")![0]!;
+		const ref = "{{vault:ref}}";
+		for (const [name,field,mode] of [["bash",ref,"tui"],["unknown",ref,"tui"],["test_http",ref,"rpc"],["test_http","{{vault:tmp:gone}}","tui"],["test_http","{{vault:a b}}","tui"],["test_http","{{vault:unfinished","tui"],["test_http",ref,"tui"]]) {
+			Object.assign(h.ctx,{mode,hasUI:true});
+			const input = {first:ref,second:field};
+			h.selectMock.mockResolvedValue("Deny");
+			expect(await call({toolName:name,input},h.ctx)).toMatchObject({block:true});
+			expect(input).toEqual({first:ref,second:field});
+		}
+		expect(h.selectMock).toHaveBeenCalledOnce();
+		const input = {example:"\\{{vault:ref}}"};
+		expect(await call({toolName:"write",input},h.ctx)).toBeUndefined();
+		expect(input.example).toBe(ref);
+	});
+
+	it("vault_save requires approval, refuses overwrite and drops the temporary key only after confirmed persistence",async () => {
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		Object.assign(h.ctx,{mode:"tui",hasUI:true});
+		const value = "synthetic-save-token";
+		Object.assign(h.ctx.ui,{custom:async () => [value]});
+		const call = (tool:string,data:unknown) => h.tools.get(tool)!.execute("save",data,undefined,undefined,h.ctx);
+		await h.commands.get("vault")!.handler("add existing --type secret --value synthetic-other-token",h.ctx);
+		await call("vault_ask",{items:[{id:"temp"}]});
+		const params = {id:"tmp:temp",as:"kept",description:"demo only"};
+		await expect(call("vault_save",{...params,as:"existing"})).rejects.toThrow(/exist|overwrite/);
+		h.selectMock.mockResolvedValueOnce("Deny");
+		await expect(call("vault_save",params)).rejects.toThrow(/denied|cancel/i);
+		h.selectMock.mockResolvedValueOnce("Save credential");
+		const result = await call("vault_save",params);
+		expect(result.structuredContent).toMatchObject({saved:true,id:"kept"});
+		expect(JSON.stringify([result,h.branch,h.selectMock.mock.calls])).not.toContain(value);
+		const { AgeBackend } = await import("../backends/age-backend.js");
+		const independentlyReopened = new AgeBackend({vaultPath,identityPath});
+		expect(await independentlyReopened.get("kept")).toMatchObject({type:"secret",value,execPolicy:"ask"});
+		expect(await independentlyReopened.get("existing")).toMatchObject({value:"synthetic-other-token"});
+		expect((await call("vault_list",{source:"ephemeral"})).structuredContent).toMatchObject({credentials:[]});
+		await expect(call("vault_save",params)).rejects.toThrow(/expired|unavailable/);
 	});
 
 	it("supports session-scoped and persistent vault_exec approval plus /vault trust & untrust", async () => {

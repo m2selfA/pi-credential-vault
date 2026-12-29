@@ -112,6 +112,20 @@ export class KeychainBackend implements CredentialBackend {
 		});
 	}
 
+	async createIfAbsent(id: string, entry: CredentialEntry): Promise<boolean> {
+		return this.enqueue(async () => {
+			const kc = await this.loadKeychain();
+			if (id === INDEX_ACCOUNT || await kc.getPassword(this.service,id) != null) return false;
+			const next = JSON.stringify(stampCredentialEntry(entry));
+			await kc.setPassword(this.service,id,next);
+			await this.addToIndex(id);
+			if (await kc.getPassword(this.service,id) !== next || !(await this.getIndex()).includes(id)) {
+				throw new Error("Keychain read-back failed. Inspect the vault before retrying.");
+			}
+			return true;
+		});
+	}
+
 	async remove(id: string): Promise<void> {
 		return this.enqueue(async () => {
 			const kc = await this.loadKeychain();

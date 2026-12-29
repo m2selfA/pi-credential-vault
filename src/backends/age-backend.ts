@@ -198,16 +198,14 @@ export class AgeBackend implements CredentialBackend {
 		const parsed: unknown = JSON.parse(plaintext);
 
 		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-			this.cache = {};
-			return this.cache;
+			throw new Error("Invalid age vault data; refusing to treat it as empty.");
 		}
 
-		const data: VaultData = {};
+		const data: VaultData = Object.create(null);
 		for (const [id, rawEntry] of Object.entries(parsed)) {
 			const normalized = normalizeCredentialEntry(rawEntry);
-			if (normalized) {
-				data[id] = normalized;
-			}
+			if (!normalized) throw new Error("Invalid age vault entry; refusing data loss.");
+			data[id] = normalized;
 		}
 
 		this.cache = data;
@@ -259,6 +257,23 @@ export class AgeBackend implements CredentialBackend {
 			const vault = await this.readVault();
 			vault[id] = stampCredentialEntry(entry, vault[id]);
 			await this.writeVault(vault);
+		});
+	}
+
+	async createIfAbsent(id: string, entry: CredentialEntry): Promise<boolean> {
+		return this.enqueue(async () => {
+			this.cache = undefined;
+			const vault = await this.readVault();
+			if (Object.hasOwn(vault,id)) return false;
+			const stamped = stampCredentialEntry(entry);
+			await this.writeVault({...vault,[id]:stamped});
+			// Read the encrypted file again; the in-memory copy is not proof of a write.
+			this.cache = undefined;
+			const actual = (await this.readVault())[id];
+			if (entry.type !== "secret" || actual?.type !== "secret" || actual.value !== entry.value || actual.execPolicy !== entry.execPolicy) {
+				throw new Error("Age read-back failed. Inspect the vault before retrying.");
+			}
+			return true;
 		});
 	}
 

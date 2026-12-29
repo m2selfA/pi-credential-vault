@@ -125,6 +125,8 @@ export function normalizeConfig(raw: unknown): VaultConfig {
 				: DEFAULT_CONFIG.injectPromptContext,
 		execApproval: normalizeExecApproval(obj.execApproval),
 		trustedExecCredentials: normalizeStringArray(obj.trustedExecCredentials),
+		enablePlaceholderSubstitution: obj.enablePlaceholderSubstitution === undefined || obj.enablePlaceholderSubstitution === true,
+		referenceTools: normalizeStringArray(obj.referenceTools),
 		age:
 			obj.age && typeof obj.age === "object" && !Array.isArray(obj.age)
 				? (obj.age as VaultConfig["age"])

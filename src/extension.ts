@@ -14,6 +14,8 @@
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { EphemeralStore, ENTRY_TYPE } from "./security/ephemeral-store.js";
+import { installReferenceHook } from "./security/reference-parser.js";
+import { registerSaveTool } from "./tools/save-tool.js";
 import { registerTemporaryTools } from "./tools/temporary-tools.js";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerVaultCommand } from "./commands/vault-command.js";
@@ -153,6 +155,8 @@ export default async function vaultExtension(pi: ExtensionAPI): Promise<void> {
 		temporary,
 	);
 
+	installReferenceHook(pi,controller,temporary);
+	registerSaveTool(pi,controller,temporary,ctx => refreshStatusAndProviders(ctx));
 	registerTemporaryTools(pi, controller, temporary);
 	registerVaultTools(pi, controller, {
 		temporary,
