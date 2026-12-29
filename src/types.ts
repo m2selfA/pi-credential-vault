@@ -147,7 +147,18 @@ export interface KeychainBackendConfig {
 	readonly service?: string;
 }
 
+export interface ExternalSourcesConfig {
+	readonly dotenv?: readonly {id:string; file:string; key:string; description?:string; envVar?:string}[];
+	readonly onePassword?: {
+		readonly account:string;
+		readonly vaults:readonly string[];
+		readonly executable:string;
+		readonly items:readonly {id:string; reference:string; description?:string; envVar?:string}[];
+	};
+}
+
 export interface VaultConfig {
+	readonly externalSources?: ExternalSourcesConfig;
 	/** Active backend type. Default: age */
 	readonly backend: BackendType;
 	/** Temporary credential lifetime, minutes (1..1440). */

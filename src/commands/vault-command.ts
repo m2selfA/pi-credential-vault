@@ -51,6 +51,7 @@ import {
 	parseVaultArgs,
 } from "./parse-args.js";
 
+import type { ExternalGrants } from "../tools/external-tools.js";
 import { askMasked } from "../ui/secret-dialog.js";
 import type { EphemeralStore } from "../security/ephemeral-store.js";
 import { redactions } from "../security/redaction-registry.js";
@@ -64,6 +65,7 @@ export function registerVaultCommand(
 	onChanged?: (ctx: ExtensionCommandContext) => Promise<void>,
 	sessionApprovedExecIds?: Set<string>,
 	temporary?: EphemeralStore,
+	grants?: ExternalGrants,
 ): void {
 	const subcommands = getSubcommands();
 
@@ -202,6 +204,13 @@ export function registerVaultCommand(
 					return;
 				case "inspect":
 					return handleInspect(controller, parsed.args, ctx);
+				case "revoke": {
+					const target = parsed.args[0];
+					if (!grants || !target) return ctx.ui.notify("Usage: /vault revoke <ext:id|all>","warning");
+					if (target === "all") grants.clear();
+					else grants.revoke(target);
+					return ctx.ui.notify("External grant inactive.","info");
+				}
 				case "forget": {
 					const target = parsed.args[0];
 					if (!temporary || !target) return ctx.ui.notify("Usage: /vault forget <id|all>","warning");
@@ -1236,6 +1245,7 @@ function handleHelp(ctx: ExtensionCommandContext): void {
 		"/vault export [target]     Export credentials to target backend or rewrite current",
 		"/vault describe [id] [...] Set description, usageHint, tags, and envVar",
 		"/vault inspect <id>        Show non-secret metadata for a credential",
+		"/vault revoke <ext:id|all> Disable external source grants",
 		"/vault forget <id|all>     Revoke temporary credentials",
 		"/vault add <id> [flags]    Store an api_key or secret with description",
 		"/vault remove <id>         Remove a credential from vault",

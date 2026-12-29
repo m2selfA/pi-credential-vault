@@ -17,6 +17,7 @@ export type {
 	CredentialMetadata,
 	CredentialSummary,
 	ExecApprovalMode,
+	ExternalSourcesConfig,
 	KeychainBackendConfig,
 	OAuthEntry,
 	SecretEntry,

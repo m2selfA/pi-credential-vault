@@ -47,6 +47,20 @@ function createSettingsItems(config: VaultConfig): SettingItem[] {
 			values: EXEC_APPROVAL_VALUES,
 		},
 		{
+			id: "ephemeralLifetimeMinutes",
+			label: "Temporary / grant TTL",
+			description: "Minutes until a new temporary credential or external grant expires",
+			currentValue: String(config.ephemeralLifetimeMinutes ?? 15),
+			values: ["1","5","15","30","60","240","1440"],
+		},
+		{
+			id: "enablePlaceholderSubstitution",
+			label: "Tool references",
+			description: `Allowed named tools: ${config.referenceTools?.join(", ") || "none"}. A terminal decision is always required.`,
+			currentValue: config.enablePlaceholderSubstitution ? "enabled" : "disabled",
+			values: ["disabled","enabled"],
+		},
+		{
 			id: "injectPromptContext",
 			label: "Prompt descriptions",
 			description:
@@ -94,6 +108,10 @@ function applyChange(
 	) {
 		return { ...config, execApproval: newValue as ExecApprovalMode };
 	}
+	if (id === "ephemeralLifetimeMinutes" && [1,5,15,30,60,240,1440].includes(Number(newValue))) {
+		return { ...config, ephemeralLifetimeMinutes: Number(newValue) };
+	}
+	if (id === "enablePlaceholderSubstitution") return { ...config,enablePlaceholderSubstitution:newValue === "enabled" };
 	if (id === "injectPromptContext") {
 		return { ...config, injectPromptContext: newValue === "enabled" };
 	}

@@ -16,6 +16,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { EphemeralStore, ENTRY_TYPE } from "./security/ephemeral-store.js";
 import { installReferenceHook } from "./security/reference-parser.js";
 import { registerSaveTool } from "./tools/save-tool.js";
+import { ExternalGrants, registerExternalTools } from "./tools/external-tools.js";
 import { registerTemporaryTools } from "./tools/temporary-tools.js";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerVaultCommand } from "./commands/vault-command.js";
@@ -144,6 +145,8 @@ export default async function vaultExtension(pi: ExtensionAPI): Promise<void> {
 	// Commands & Agent Tools
 	// -----------------------------------------------------------------------
 
+	const grants = new ExternalGrants(controller);
+	registerExternalTools(pi,grants);
 	registerVaultCommand(
 		pi,
 		controller,
@@ -152,14 +155,14 @@ export default async function vaultExtension(pi: ExtensionAPI): Promise<void> {
 			await refreshStatusAndProviders(ctx, true);
 		},
 		sessionApprovedExecIds,
-		temporary,
+		temporary, grants,
 	);
 
-	installReferenceHook(pi,controller,temporary);
+	installReferenceHook(pi,controller,temporary,grants);
 	registerSaveTool(pi,controller,temporary,ctx => refreshStatusAndProviders(ctx));
 	registerTemporaryTools(pi, controller, temporary);
 	registerVaultTools(pi, controller, {
-		temporary,
+		temporary, grants,
 		sessionApprovedExecIds,
 		onCredentialMutated: async () => {
 			if (lastContext) {

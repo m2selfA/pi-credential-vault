@@ -183,6 +183,7 @@ beforeEach(async () => {
 					excludeProviders: ["openai-codex"],
 					injectPromptContext: true,
 					referenceTools: ["test_http", "bash"],
+					externalSources: { dotenv:[{id:"team", file:".env.demo", key:"TEAM_TOKEN"}] },
 					age: {
 						identityPath,
 						vaultPath,
@@ -553,6 +554,62 @@ describe("vaultExtension tools, prompt injection, and commands", () => {
 		expect(await independentlyReopened.get("existing")).toMatchObject({value:"synthetic-other-token"});
 		expect((await call("vault_list",{source:"ephemeral"})).structuredContent).toMatchObject({credentials:[]});
 		await expect(call("vault_save",params)).rejects.toThrow(/expired|unavailable/);
+	});
+
+	it("external grants are scoped, command approval is still required, and revoke blocks the next use", async () => {
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		const run = (tool:string,params:unknown) => h.tools.get(tool)!.execute("ext",params,undefined,undefined,h.ctx);
+		const param = {command:"node env-check.cjs",credentials:[{id:"ext:team"}]};
+		const list = await run("vault_list",{source:"external"});
+		expect(list.structuredContent).toMatchObject({credentials:[{id:"ext:team",source:"external",granted:false}]});
+		await expect(run("vault_grant",{id:"ext:team"})).rejects.toThrow(/terminal/);
+		Object.assign(h.ctx,{mode:"tui",hasUI:true});
+		await expect(run("vault_exec",param)).rejects.toThrow(/grant/);
+		writeFileSync(join(tmp,".env.demo"),"TEAM_TOKEN=external-demo-test\n");
+		writeFileSync(join(tmp,"env-check.cjs"),"process.stdout.write(process.env.TEAM_TOKEN || 'missing')");
+		h.selectMock.mockResolvedValueOnce("Grant access");
+		const grant = await run("vault_grant",{id:"ext:team"});
+		expect(JSON.stringify(grant)).not.toContain("external-demo-test");
+		expect(h.selectMock.mock.calls[0]?.[0]).toMatch(/not.*ignored/i);
+		const res = await run("vault_exec",param);
+		expect(res.structuredContent).toMatchObject({exitCode:0,stdout:"[REDACTED:ext:team]"});
+		expect(h.selectMock).toHaveBeenCalledTimes(2);
+		expect(h.branch).toEqual([]);
+		await run("vault_revoke",{id:"ext:team"});
+		await expect(run("vault_exec",param)).rejects.toThrow(/grant/);
+	});
+
+	it("grant expiry, revocation during approval, and branch changes block late use", async () => {
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		Object.assign(h.ctx,{mode:"tui",hasUI:true});
+		const run = (tool:string,params:unknown) => h.tools.get(tool)!.execute("ext",params,undefined,undefined,h.ctx);
+		const arg = {id:"ext:team"};
+		const exec = () => run("vault_exec",{command:"echo no",credentials:[arg]});
+		writeFileSync(join(tmp,".env.demo"),"TEAM_TOKEN=external-demo-test\n");
+		const grant = () => { h.selectMock.mockResolvedValueOnce("Grant access"); return run("vault_grant",arg); };
+		await grant();
+		h.selectMock.mockImplementationOnce(async () => { await run("vault_revoke",arg); return "Allow once"; });
+		await expect(exec()).rejects.toThrow(/revoked/);
+		const res = await grant();
+		const now = vi.spyOn(Date,"now").mockReturnValue((res.structuredContent as {expiresAt:number}).expiresAt);
+		try { await expect(exec()).rejects.toThrow(/grant/); } finally { now.mockRestore(); }
+		await grant();
+		for (const handler of h.handlers.get("session_tree")!) await handler({},h.ctx);
+		await expect(exec()).rejects.toThrow(/grant/);
+	});
+
+	it("does not transfer an external grant to another execution directory", async () => {
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		Object.assign(h.ctx,{mode:"tui",hasUI:true});
+		const run = (name:string,input:unknown) => h.tools.get(name)!.execute("ext",input,undefined,undefined,h.ctx);
+		const arg = {id:"ext:team"};
+		writeFileSync(join(tmp,".env.demo"),"TEAM_TOKEN=external-demo-test\n");
+		h.selectMock.mockResolvedValueOnce("Grant access");
+		await run("vault_grant",arg);
+		await expect(run("vault_exec",{command:"echo no",cwd:agentDir,credentials:[arg]})).rejects.toThrow(/directory/);
 	});
 
 	it("supports session-scoped and persistent vault_exec approval plus /vault trust & untrust", async () => {

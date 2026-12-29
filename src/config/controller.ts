@@ -19,6 +19,7 @@ import type {
 	ExecApprovalMode,
 	VaultConfig,
 } from "../types.js";
+import { normalizeExternalSources } from "../services/external-sources.js";
 import { DEFAULT_CONFIG, SETTINGS_KEY } from "./defaults.js";
 
 function getSettingsFile(): string {
@@ -127,6 +128,7 @@ export function normalizeConfig(raw: unknown): VaultConfig {
 		trustedExecCredentials: normalizeStringArray(obj.trustedExecCredentials),
 		enablePlaceholderSubstitution: obj.enablePlaceholderSubstitution === undefined || obj.enablePlaceholderSubstitution === true,
 		referenceTools: normalizeStringArray(obj.referenceTools),
+		externalSources: normalizeExternalSources(obj.externalSources),
 		age:
 			obj.age && typeof obj.age === "object" && !Array.isArray(obj.age)
 				? (obj.age as VaultConfig["age"])

@@ -1,3 +1,5 @@
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExternalGrants } from "../tools/external-tools.js";
 import type { VaultController } from "../config/controller.js";
 import type { EphemeralStore } from "../security/ephemeral-store.js";
 import type { CredentialEntry, CredentialExecPolicy } from "../types.js";
@@ -14,7 +16,8 @@ export interface Resolution {
 }
 
 export async function resolveCredential(controller: VaultController, temporary: EphemeralStore,
-	id: string): Promise<Resolution> {
+	id: string, grants: ExternalGrants, ctx: ExtensionContext, signal?: AbortSignal): Promise<Resolution> {
+	if (id.startsWith("ext:")) return grants.resolve(id,ctx,signal);
 	if (id.startsWith("tmp:")) {
 		const name = id.slice(4);
 		const held = temporary.get(name);

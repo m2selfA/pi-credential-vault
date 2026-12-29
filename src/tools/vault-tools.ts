@@ -6,8 +6,11 @@
  * - vault_exec: Execute a command with selected vault credential(s) injected into process env and redacted from output.
  * - vault_use_provider: Switch Pi's active model/provider based on vault-backed credentials.
  */
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import type { ExternalGrants } from "./external-tools.js";
 import type { EphemeralStore } from "../security/ephemeral-store.js";
 import { resolveCredential } from "../services/credential-resolver.js";
 import { redactions } from "../security/redaction-registry.js";
@@ -24,7 +27,7 @@ import {
 import { execCommandWithEnv, getShellInvocation } from "../utils/shell.js";
 
 const VaultListParams = Type.Object({
-	source: Type.Optional(Type.Union([Type.Literal("all"),Type.Literal("vault"),Type.Literal("ephemeral")])),
+	source: Type.Optional(Type.Union([Type.Literal("all"),Type.Literal("vault"),Type.Literal("ephemeral"),Type.Literal("external")])),
 	query: Type.Optional(
 		Type.String({
 			description:
@@ -133,6 +136,8 @@ const VaultUseProviderParams = Type.Object({
 
 const CredentialSummaryOutputSchema = Type.Object({
 	source: Type.Optional(Type.String()),
+	locator: Type.Optional(Type.String()),
+	granted: Type.Optional(Type.Boolean()),
 	expiresAt: Type.Optional(Type.Number()),
 	id: Type.String(),
 	type: Type.String(),
@@ -183,6 +188,7 @@ async function ensureBackendReady(controller: VaultController): Promise<void> {
 
 export interface VaultToolsOptions {
 	temporary: EphemeralStore;
+	grants: ExternalGrants;
 	onCredentialMutated?: () => Promise<void>;
 	/** Session-level allowlist for vault_exec (cleared on session reset/reload). */
 	sessionApprovedExecIds?: Set<string>;
@@ -215,22 +221,25 @@ export function registerVaultTools(
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const status = await controller.getBackendStatus();
 			const source = params.source ?? "all";
-			const stored = !status.available || source === "ephemeral" ? [] : await listCredentialSummaries(controller.getBackend(), {
+			const stored = !status.available || (source !== "vault" && source !== "all") ? [] : await listCredentialSummaries(controller.getBackend(), {
 				modelRegistry: ctx.modelRegistry,
 				isProviderManaged: (id) => controller.isProviderManaged(id),
 				isExecTrusted: (id) => controller.isExecCredentialTrusted(id),
 				query: params.query, kind: params.kind, tag: params.tag,
 			});
-			const temp = source === "vault" || params.kind === "provider" || params.tag ? [] : options.temporary.list()
+			const temp = (source !== "ephemeral" && source !== "all") || params.kind === "provider" || params.tag ? [] : options.temporary.list()
 				.map(item => ({...item,id:`tmp:${item.id}`,models:undefined,execTrusted:false}))
 				.filter(item => [item.id,item.description,item.envVar].join(" ").toLowerCase().includes(params.query?.toLowerCase() ?? ""));
-			const summaries = [...stored.map(s => ({...s,source:"vault" as const})),...temp];
+			const external = (source !== "external" && source !== "all") || params.kind === "provider" || params.tag ? [] :
+				options.grants.list(ctx.cwd,params.query).map(item => ({...item,models:undefined,usageHint:undefined,tags:undefined,updatedAt:undefined}));
+			const summaries = [...stored.map(s => ({...s,source:"vault" as const})),...temp,...external];
 
 			const payload = {
 				backend: controller.getConfig().backend,
 				available: status.available,
 				credentials: summaries.map((s) => ({
 					source: s.source,
+					...("locator" in s ? {locator:s.locator,granted:s.granted} : {}),
 					...("expiresAt" in s ? { expiresAt: s.expiresAt } : {}),
 					id: s.id,
 					type: s.type,
@@ -260,7 +269,8 @@ export function registerVaultTools(
 			}
 
 			const lines = summaries.map((s) => {
-				const meta: string[] = [s.type, s.kind];
+				const meta: string[] = [s.type, s.kind, s.source];
+				if ("locator" in s) meta.push(s.locator,s.granted ? "granted" : "use vault_grant");
 				if (s.envVar) meta.push(`env:${s.envVar}`);
 				if (s.tags?.length) meta.push(`tags:${s.tags.join(",")}`);
 				if (s.models?.length) {
@@ -400,14 +410,21 @@ export function registerVaultTools(
 			const secretsToRedact: Array<{id:string;value:string}> = [];
 			const summaryLines: string[] = [];
 			const prompts = new Set<string>();
-			const cwd = params.cwd ?? ctx.cwd;
+			const cwd = realpathSync(resolve(ctx.cwd, params.cwd ?? "."));
+			const external = bindings.some(b => b.id.startsWith("ext:"));
+			const checkDirectory = () => {
+				if (external && (cwd !== realpathSync(ctx.cwd) || realpathSync(cwd) !== cwd)) {
+					throw new Error("External grant does not cover this execution directory.");
+				}
+			};
+			checkDirectory();
 			const plans = [];
 			const names = new Set<string>();
 			let onceOnly = execApproval === "always";
 			let stdin: string | undefined;
 			for (const binding of bindings) {
 				const {id} = binding;
-				const plan = await resolveCredential(controller,options.temporary,id);
+				const plan = await resolveCredential(controller,options.temporary,id,options.grants,ctx,signal);
 				const target = binding.stdin ? undefined : binding.envVar?.trim() || plan.envVar;
 				const vars = target ? [target,...plan.extraNames] : [];
 				for (const name of vars) {
@@ -426,9 +443,11 @@ export function registerVaultTools(
 				lines: [...summaryLines, `Directory: ${cwd}`, `Command: ${params.command}`],
 				signal, onMutation: options.onCredentialMutated,
 			});
+			const current = new Map<string,Awaited<ReturnType<typeof plans[number]["plan"]["read"]>>>();
 			for (const {id,target,plan} of plans) {
 				signal?.throwIfAborted();
-				const entry = await plan.read();
+				const entry = current.get(id) ?? await plan.read();
+				current.set(id,entry);
 				const primary = getPrimarySecretValue(entry);
 				if (!primary || primary.includes("\0")) throw new Error("Empty or unsupported credential.");
 				if (target) {
@@ -443,6 +462,7 @@ export function registerVaultTools(
 			}
 			for (const {plan} of plans) plan.check();
 			signal?.throwIfAborted();
+			checkDirectory();
 			const {shell,args} = getShellInvocation(params.command);
 			const result = await execCommandWithEnv(shell,args,{
 				cwd,env:injectedEnv,stdin,signal,timeoutMs:params.timeoutMs ?? 30_000,

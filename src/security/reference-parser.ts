@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExternalGrants } from "../tools/external-tools.js";
 import type { VaultController } from "../config/controller.js";
 import { resolveCredential, type Resolution } from "../services/credential-resolver.js";
 import { getPrimarySecretValue } from "../services/vault-service.js";
@@ -39,7 +40,7 @@ function transform(data: unknown, lookup: (id:string) => string, depth = 0): unk
 	}));
 }
 
-export function installReferenceHook(pi: ExtensionAPI,controller: VaultController,temporary: EphemeralStore): void {
+export function installReferenceHook(pi: ExtensionAPI,controller: VaultController,temporary: EphemeralStore,grants: ExternalGrants): void {
 	pi.on("tool_call",async (event,ctx) => {
 		try {
 			const input = event.input, original = JSON.stringify(input);
@@ -55,8 +56,9 @@ export function installReferenceHook(pi: ExtensionAPI,controller: VaultControlle
 			requireTerminal(ctx);
 			ctx.signal?.throwIfAborted();
 			const plans = new Map<string,Resolution>();
-			for (const id of ids) plans.set(id,await resolveCredential(controller,temporary,id));
+			for (const id of ids) plans.set(id,await resolveCredential(controller,temporary,id,grants,ctx,ctx.signal));
 			const title = [`Send secrets to ${event.toolName} once?`, `IDs: ${[...ids].join(", ")}`,
+				...Array.from(plans,([id,plan]) => `${id} ${plan.description ?? ""}`),
 				"This tool and later extensions can read these values.",redactions.text(original)].map(displayText).join("\n");
 			if (await ctx.ui.select(title,["Deny","Allow once"],{signal:ctx.signal}) !== "Allow once") {
 				return {block:true,reason:"Vault reference request denied."};
