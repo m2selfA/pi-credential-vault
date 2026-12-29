@@ -53,6 +53,7 @@ describe("Pi 1.6 native Provider vault integration", () => {
 			isExecCredentialTrusted: () => false,
 			trustExecCredentials: () => {},
 			untrustExecCredentials: () => {},
+			assertSettingsCurrent: () => {},
 			reload: () => {},
 		};
 	});
@@ -306,7 +307,7 @@ describe("Pi 1.6 native Provider vault integration", () => {
 
 		releaseVaultOwnedProviders(
 			{ unregisterProvider },
-			{ getRegisteredNativeProvider: () => wrapper },
+			{ getRegisteredNativeProvider() { expect(this).toBeDefined(); return wrapper; } },
 			overridden,
 		);
 

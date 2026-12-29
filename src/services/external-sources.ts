@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { helperEnvironment } from "../utils/helper-env.js";
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
@@ -15,8 +16,10 @@ const isObject = (v: unknown): v is Record<string,unknown> => v !== null && type
 export function normalizeExternalSources(raw: unknown): ExternalSourcesConfig | undefined {
 	if (!isObject(raw) || Object.keys(raw).some(k => k !== "dotenv" && k !== "onePassword")) return undefined;
 	const seen = new Set<string>();
-	function valid(item: unknown): item is Record<string,unknown> {
+	function valid(item: unknown, fields: string[]): item is Record<string,unknown> {
 		if (!isObject(item) || typeof item.id !== "string" || !VALID_ID.test(item.id) || seen.has(item.id)) return false;
+		const allowed = new Set(["id","envVar","description",...fields]);
+		if (Object.keys(item).some(k => !allowed.has(k))) return false;
 		seen.add(item.id);
 		return (item.envVar === undefined || (typeof item.envVar === "string" && ENV.test(item.envVar)))
 			&& (item.description === undefined || (typeof item.description === "string" && item.description.length <= 240));
@@ -25,18 +28,19 @@ export function normalizeExternalSources(raw: unknown): ExternalSourcesConfig | 
 	if (entries !== undefined) {
 		if (!Array.isArray(entries) || entries.length > 256) return undefined;
 		for (const item of entries) {
-			if (!valid(item) || typeof item.key !== "string" || !ENV.test(item.key) || typeof item.file !== "string"
+			if (!valid(item,["file","key"]) || typeof item.key !== "string" || !ENV.test(item.key) || typeof item.file !== "string"
 				|| !/^(?:[A-Za-z0-9_-]+\/)*\.env(?:\.[A-Za-z0-9_-]+)*$/.test(item.file)) return undefined;
 		}
 	}
 	const op = raw.onePassword;
 	if (op !== undefined) {
-		if (!isObject(op) || typeof op.account !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._@-]+$/.test(op.account)
+		if (!isObject(op) || Object.keys(op).some(k => !["executable","account","vaults","items"].includes(k))
+			|| typeof op.account !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._@-]+$/.test(op.account)
 			|| typeof op.executable !== "string" || !isAbsolute(op.executable) || /[\x00\r\n]/.test(op.executable)
 			|| !Array.isArray(op.vaults) || !op.vaults.length || !op.vaults.every(v => typeof v === "string" && v.trim() && v.trim() === v)
 			|| !Array.isArray(op.items) || op.items.length > 256) return undefined;
 		for (const item of op.items) {
-			if (!valid(item) || typeof item.reference !== "string") return undefined;
+			if (!valid(item,["reference"]) || typeof item.reference !== "string") return undefined;
 			const vault = LOCATOR.exec(item.reference)?.[1];
 			if (!vault || !op.vaults.includes(vault)) return undefined;
 		}
@@ -54,7 +58,7 @@ export interface ExternalSecretProvider {
 type OpReader = (exe:string,args:string[],signal?:AbortSignal) => Promise<string>;
 const readOp: OpReader = async (exe,args,signal) => {
 	const {stdout} = await exec(exe,args,{
-		env:{...process.env,OP_CACHE:"false"}, timeout:30000, windowsHide:true,
+		env:helperEnvironment("op"), timeout:30000, windowsHide:true,
 		maxBuffer:64*1024, signal, encoding:"utf8", shell:false,
 	});
 	return stdout;
@@ -113,7 +117,7 @@ export class ExternalSources implements ExternalSecretProvider {
 		const env = this.config?.dotenv?.find(e => `ext:${e.id}` === id);
 		if (env) {
 			try {
-				await exec("git",["-c","core.fsmonitor=false","check-ignore","--quiet","--",env.file],{cwd,timeout:3000,windowsHide:true});
+				await exec("git",["-c","core.fsmonitor=false","check-ignore","--quiet","--",env.file],{cwd,env:helperEnvironment("local"),timeout:3000,windowsHide:true});
 			} catch { warning = "Warning: file not confirmed ignored by Git (tracked, not ignored or Git unavailable)."; }
 		}
 		return {...item,warning};

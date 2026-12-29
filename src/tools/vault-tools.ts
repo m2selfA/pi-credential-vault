@@ -14,7 +14,7 @@ import type { ExternalGrants } from "./external-tools.js";
 import type { EphemeralStore } from "../security/ephemeral-store.js";
 import { resolveCredential } from "../services/credential-resolver.js";
 import { redactions } from "../security/redaction-registry.js";
-import { approveExecution, needsApproval } from "../ui/approval-dialog.js";
+import { approveExecution, needsApproval, vaultSignal } from "../ui/approval-dialog.js";
 import type { VaultController } from "../config/controller.js";
 import { withUpdatedMetadata } from "../entries.js";
 import {
@@ -98,7 +98,7 @@ const VaultExecBindingSchema = Type.Object({
 				"Environment variable name to bind (defaults to entry.envVar or PI_VAULT_<ID>).",
 		}),
 	),
-});
+},{additionalProperties:false});
 
 const VaultExecParams = Type.Object({
 	command: Type.String({
@@ -119,7 +119,7 @@ const VaultExecParams = Type.Object({
 			description: "Execution timeout in milliseconds (default 30000).",
 		}),
 	),
-});
+},{additionalProperties:false});
 
 const VaultUseProviderParams = Type.Object({
 	provider: Type.String({
@@ -205,12 +205,12 @@ export function registerVaultTools(
 		name: "vault_list",
 		label: "Vault List",
 		description:
-			"List stored credentials in Pi Credential Vault along with their non-secret descriptions, usage hints, tags, target env vars, and available LLM models. Never returns secret values.",
+			"List metadata from the vault, current tmp: entries and configured ext: locators. Use source=all, vault, ephemeral or external. Never returns secret values.",
 		promptSnippet:
 			"List vault credentials and their descriptions/usage hints to decide which credential or provider fits the task",
 		promptGuidelines: [
 			"When multiple credentials or LLM providers could apply, check their descriptions and usage hints (via the vault prompt section or vault_list) before choosing one or executing commands.",
-			"Never ask the user to paste secrets into chat if a suitable credential already exists in the vault; inspect vault_list first.",
+			"Never request secrets in chat. Inspect vault_list first, use vault_grant for an ext: locator, or request a missing value with vault_ask in the TUI. Respect a refusal.",
 		],
 		parameters: VaultListParams,
 		outputSchema: VaultListOutputSchema,
@@ -386,11 +386,11 @@ export function registerVaultTools(
 		name: "vault_exec",
 		label: "Vault Exec",
 		description:
-			"Run a command with vault or tmp: IDs via child environment and/or one UTF-8 stdin value followed by EOF. Not a PTY. Known values are masked in returned output.",
+			"Run a command with stored, tmp: or granted ext: IDs via child environment or one UTF-8 stdin value followed by EOF. Not an interactive PTY. Known values are masked in returned output.",
 		promptSnippet:
-			"Execute a shell command with specific vault credentials injected into environment variables",
+			"Execute with selected credential IDs via child env or exact stdin + EOF",
 		promptGuidelines: [
-			"Use vault_exec instead of plain bash/powershell whenever a command needs a secret stored in the vault, matching the credential's description/usageHint to pick the right entry.",
+			"Use vault_exec instead of plain bash/powershell for credentials. Match the description and usageHint. Bind an env variable or use stdinCredential for a CLI that reads to EOF; never put values or Vault placeholders in command text.",
 		],
 		parameters: VaultExecParams,
 		outputSchema: VaultExecOutputSchema,
@@ -400,11 +400,26 @@ export function registerVaultTools(
 			openWorldHint: true,
 		},
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
-			signal?.throwIfAborted();
-			const bindings: Array<{id:string;envVar?:string;stdin?:boolean}> = [...(params.credentials ?? [])];
+			signal = vaultSignal(controller,ctx,signal);
+			signal.throwIfAborted();
+			const policy = controller.getConfig();
+			const request = JSON.stringify(params);
+			const {command,timeoutMs} = params;
+			const checkRequest = () => {
+				signal?.throwIfAborted();
+				controller.assertSettingsCurrent();
+				if (policy !== controller.getConfig() || request !== JSON.stringify(params)) throw new Error("Command or policy changed during approval.");
+			};
+			checkRequest();
+			// The only way to bind stdin is the top-level stdinCredential. Do not
+			// accept or spread internal flags from direct extension calls either.
+			const bindings: Array<{id:string;envVar?:string;stdin?:boolean}> = (params.credentials ?? []).map(binding => {
+				if (Object.keys(binding).some(key => key !== "id" && key !== "envVar")) throw new Error("Unexpected credential binding field.");
+				return {id:binding.id,envVar:binding.envVar};
+			});
 			if (params.stdinCredential) bindings.push({id:params.stdinCredential,stdin:true});
 			if (!bindings.length) throw new Error("Provide credentials or stdinCredential.");
-			const execApproval = controller.getConfig().execApproval ?? "ask";
+			const execApproval = policy.execApproval ?? "ask";
 			const injectedEnv: Record<string,string> = Object.create(null);
 			const injectedVars: string[] = [];
 			const secretsToRedact: Array<{id:string;value:string}> = [];
@@ -438,11 +453,12 @@ export function registerVaultTools(
 				if (plan.onceOnly || binding.stdin || needsApproval(execApproval,plan.policy,
 					sessionApprovedExecIds.has(id),controller.isExecCredentialTrusted(id))) prompts.add(id);
 			}
-			if (prompts.size) await approveExecution(ctx, {
-				controller, ids: [...prompts], sessionApprovedExecIds, onceOnly,
-				lines: [...summaryLines, `Directory: ${cwd}`, `Command: ${params.command}`],
-				signal, onMutation: options.onCredentialMutated,
-			});
+			checkRequest();
+			const approval = prompts.size ? await approveExecution(ctx, {
+				controller,onceOnly,signal,
+				lines: [...summaryLines,`Directory: ${cwd}`,`Command: ${command}`],
+			}) : undefined;
+			checkRequest();
 			const current = new Map<string,Awaited<ReturnType<typeof plans[number]["plan"]["read"]>>>();
 			for (const {id,target,plan} of plans) {
 				signal?.throwIfAborted();
@@ -463,11 +479,18 @@ export function registerVaultTools(
 			for (const {plan} of plans) plan.check();
 			signal?.throwIfAborted();
 			checkDirectory();
-			const {shell,args} = getShellInvocation(params.command);
+			const {shell,args} = getShellInvocation(command);
+			checkRequest();
+			if (approval === "session") for (const id of prompts) sessionApprovedExecIds.add(id);
+			if (approval === "permanent") controller.trustExecCredentials([...prompts]);
 			const result = await execCommandWithEnv(shell,args,{
-				cwd,env:injectedEnv,stdin,signal,timeoutMs:params.timeoutMs ?? 30_000,
+				cwd,env:injectedEnv,stdin,signal,timeoutMs:timeoutMs ?? 30_000,
 			});
 
+			if (approval === "permanent") {
+				try { await options.onCredentialMutated?.(); }
+				catch { ctx.ui.notify("Trust saved; Vault status refresh failed.","warning"); }
+			}
 			const redactedStdout = redactSecrets(result.stdout, secretsToRedact);
 			const redactedStderr = redactSecrets(result.stderr, secretsToRedact);
 

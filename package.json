@@ -20,6 +20,7 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm test",
+    "check:runtime": "node scripts/check-pi-runtime.mjs",
     "prepublishOnly": "npm run check"
   },
   "pi": {
@@ -30,6 +31,7 @@
   "files": [
     "index.ts",
     "src/",
+    "!src/__tests__/",
     "README.md",
     "LICENSE",
     "CHANGELOG.md"

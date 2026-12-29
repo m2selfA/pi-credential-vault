@@ -42,7 +42,7 @@ function createSettingsItems(config: VaultConfig): SettingItem[] {
 			id: "execApproval",
 			label: "vault_exec approval",
 			description:
-				"ask = prompt unless trusted (session or persistent), always = prompt every call, auto = no prompt unless entry sets ask",
+				"Stored env bindings: ask unless trusted, always ask, or auto unless an entry requires approval. Temporary, external and stdin always prompt.",
 			currentValue: execApproval,
 			values: EXEC_APPROVAL_VALUES,
 		},

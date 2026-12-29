@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -9,7 +9,7 @@ import type {
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { generateAgeIdentity } from "../backends/age-backend.js";
+import { AgeBackend, generateAgeIdentity } from "../backends/age-backend.js";
 import type { CredentialEntry } from "../types.js";
 
 const tmp = mkdtempSync(join(tmpdir(), "vault-ext-test-"));
@@ -531,6 +531,43 @@ describe("vaultExtension tools, prompt injection, and commands", () => {
 		expect(input.example).toBe(ref);
 	});
 
+	it("rejects undeclared stdin on environment bindings before prompting or starting a process",async () => {
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		await h.commands.get("vault")!.handler("add name --type secret --value synthetic-input",h.ctx);
+		Object.assign(h.ctx,{mode:"tui",hasUI:true});
+		const request = {credentials:[{id:"name",stdin:true}],command:`node -e "require('fs').writeFileSync('unexpected-stdin','bad')"`};
+		await expect(h.tools.get("vault_exec")!.execute("extra",request,undefined,undefined,h.ctx)).rejects.toThrow(/binding/i);
+		expect(h.selectMock).not.toHaveBeenCalled();
+		expect(existsSync(join(tmp,"unexpected-stdin"))).toBe(false);
+	});
+	it("rejects capture request drift before binding the submitted fields", async () => {
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		const params = {items:[{id:"shown",envVar:"SHOWN"}]};
+		const values = ["synthetic-capture-value"];
+		Object.assign(h.ctx,{mode:"tui",hasUI:true});
+		Object.assign(h.ctx.ui,{custom:async () => {
+			params.items[0] = {id:"changed",envVar:"OTHER"};
+			return values;
+		}});
+		await expect(h.tools.get("vault_ask")!.execute("drift",params,undefined,undefined,h.ctx)).rejects.toThrow(/changed/i);
+		expect(h.branch).toHaveLength(0);
+		expect(values).toEqual([""]);
+	});
+	it("rejects save request drift without storing changed tags or retiring the key",async () => {
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		Object.assign(h.ctx,{mode:"tui",hasUI:true});
+		Object.assign(h.ctx.ui,{custom:async () => ["synthetic-unchanged-input"]});
+		const call = (name:string,data:unknown) => h.tools.get(name)!.execute("drift",data,undefined,undefined,h.ctx);
+		await call("vault_ask",{items:[{id:"proposal"}]});
+		const params = {id:"tmp:proposal",as:"saved",tags:["shown"]};
+		h.selectMock.mockImplementationOnce(async () => { params.tags.push("changed"); return "Save credential"; });
+		await expect(call("vault_save",params)).rejects.toThrow(/changed/i);
+		expect(await new AgeBackend({vaultPath,identityPath}).get("saved")).toBeUndefined();
+		expect((await call("vault_list",{source:"ephemeral"})).structuredContent).toMatchObject({credentials:[{id:"tmp:proposal"}]});
+	});
 	it("vault_save requires approval, refuses overwrite and drops the temporary key only after confirmed persistence",async () => {
 		const h = createFakePiHarness();
 		await vaultExtension(h.pi);
@@ -548,7 +585,6 @@ describe("vaultExtension tools, prompt injection, and commands", () => {
 		const result = await call("vault_save",params);
 		expect(result.structuredContent).toMatchObject({saved:true,id:"kept"});
 		expect(JSON.stringify([result,h.branch,h.selectMock.mock.calls])).not.toContain(value);
-		const { AgeBackend } = await import("../backends/age-backend.js");
 		const independentlyReopened = new AgeBackend({vaultPath,identityPath});
 		expect(await independentlyReopened.get("kept")).toMatchObject({type:"secret",value,execPolicy:"ask"});
 		expect(await independentlyReopened.get("existing")).toMatchObject({value:"synthetic-other-token"});
@@ -572,6 +608,7 @@ describe("vaultExtension tools, prompt injection, and commands", () => {
 		const grant = await run("vault_grant",{id:"ext:team"});
 		expect(JSON.stringify(grant)).not.toContain("external-demo-test");
 		expect(h.selectMock.mock.calls[0]?.[0]).toMatch(/not.*ignored/i);
+		expect(h.notifications).toContainEqual({type:"warning",message:expect.stringMatching(/\.env\.demo.*not.*ignored/i)});
 		const res = await run("vault_exec",param);
 		expect(res.structuredContent).toMatchObject({exitCode:0,stdout:"[REDACTED:ext:team]"});
 		expect(h.selectMock).toHaveBeenCalledTimes(2);
@@ -610,6 +647,103 @@ describe("vaultExtension tools, prompt injection, and commands", () => {
 		h.selectMock.mockResolvedValueOnce("Grant access");
 		await run("vault_grant",arg);
 		await expect(run("vault_exec",{command:"echo no",cwd:agentDir,credentials:[arg]})).rejects.toThrow(/directory/);
+	});
+
+	it("untrust --all also revokes explicit auto overrides regardless of where they were granted", async () => {
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		const cmd = h.commands.get("vault")!;
+		await cmd.handler("add legacy --type secret --value fake-legacy --exec auto",h.ctx);
+		await cmd.handler("untrust --all",h.ctx);
+		await expect(h.tools.get("vault_exec")!.execute("t",{command:"echo unexpected",credentials:[{id:"legacy"}]},undefined,undefined,h.ctx)).rejects.toThrow(/terminal/);
+	});
+	it("rejects a pending capture across a session-tree switch",async () => {
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		Object.assign(h.ctx,{mode:"tui",hasUI:true});
+		Object.assign(h.ctx.ui,{custom:async () => {
+			for (const fn of h.handlers.get("session_tree")!) await fn({},h.ctx);
+			return ["ignore-stale-capture"];
+		}});
+		const out = await h.tools.get("vault_ask")!.execute("branch",{items:[{id:"temp"}]},undefined,undefined,h.ctx);
+		expect(out.structuredContent).toMatchObject({cancelled:true,provided:[]});
+		expect(h.branch).toHaveLength(0);
+	});
+	it("rejects late approval from a different branch before spawning or recording trust", async () => {
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		await h.commands.get("vault")!.handler("add late --type secret --value synthetic-late",h.ctx);
+		Object.assign(h.ctx,{mode:"tui",hasUI:true});
+		h.selectMock.mockImplementationOnce(async () => {
+			for (const fn of h.handlers.get("session_tree")!) await fn({},h.ctx);
+			return "Allow for this session";
+		});
+		const run = () => h.tools.get("vault_exec")!.execute("late",{
+			command:`node -e "require('fs').writeFileSync('late-child','bad')"`,credentials:[{id:"late"}]
+		},undefined,undefined,h.ctx);
+		await expect(run()).rejects.toThrow(/abort|cancel|changed/i);
+		expect(existsSync(join(tmp,"late-child"))).toBe(false);
+		Object.assign(h.ctx,{hasUI:false});
+		await expect(run()).rejects.toThrow(/terminal/);
+	});
+	it("does not execute a superseded command after the approval dialog opens",async () => {
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		await h.commands.get("vault")!.handler("add late --type secret --value synthetic-late",h.ctx);
+		Object.assign(h.ctx,{mode:"tui",hasUI:true});
+		const params = {command:"echo approved",credentials:[{id:"late"}]};
+		h.selectMock.mockImplementationOnce(async () => {
+			params.command=`node -e "require('fs').writeFileSync('changed-child','bad')"`;
+			return "Allow once";
+		});
+		await expect(h.tools.get("vault_exec")!.execute("late",params,undefined,undefined,h.ctx)).rejects.toThrow(/changed/i);
+		expect(existsSync(join(tmp,"changed-child"))).toBe(false);
+	});
+	it("leaves no persistent approval for a credential that failed revalidation",async () => {
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		const cmd = h.commands.get("vault")!;
+		await cmd.handler("add late --type secret --value synthetic-late",h.ctx);
+		Object.assign(h.ctx,{mode:"tui",hasUI:true});
+		h.selectMock.mockImplementationOnce(async () => {
+			await new AgeBackend({identityPath,vaultPath}).set("late",{type:"secret",value:"changed-after-prompt"});
+			return "Always allow (remember permanently)";
+		});
+		const run = () => h.tools.get("vault_exec")!.execute("late",{command:"echo unused",credentials:[{id:"late"}]},undefined,undefined,h.ctx);
+		await expect(run()).rejects.toThrow(/changed/i);
+		Object.assign(h.ctx,{hasUI:false});
+		await expect(run()).rejects.toThrow(/terminal/);
+	});
+	it("checks external Vault settings drift without overwriting a different host's change",async () => {
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		const cmd = h.commands.get("vault")!;
+		await cmd.handler("add site --type secret --value test-credential --exec auto",h.ctx);
+		const config = JSON.parse(readFileSync(settingsPath,"utf8"));
+		config["pi-credential-vault"].execApproval="always";
+		const external = JSON.stringify(config);
+		writeFileSync(settingsPath,external);
+		await expect(h.tools.get("vault_exec")!.execute("drift",{command:"echo unexpected",credentials:[{id:"site"}]},undefined,undefined,h.ctx)).rejects.toThrow(/settings|reload/i);
+		await expect(cmd.handler("trust --all",h.ctx)).rejects.toThrow(/settings|reload/i);
+		expect(readFileSync(settingsPath,"utf8")).toBe(external);
+	});
+	it("refuses to replace invalid settings while persisting trust",async () => {
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		writeFileSync(settingsPath,"{broken-json");
+		await expect(h.commands.get("vault")!.handler("trust --all",h.ctx)).rejects.toThrow(/settings/i);
+		expect(readFileSync(settingsPath,"utf8")).toBe("{broken-json");
+	});
+	it("rejects a second vault dialog during masked capture",async () => {
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		Object.assign(h.ctx,{mode:"tui",hasUI:true});
+		Object.assign(h.ctx.ui,{custom:async () => {
+			await expect(h.tools.get("vault_grant")!.execute("grant",{id:"ext:team"},undefined,undefined,h.ctx)).rejects.toThrow(/dialog/);
+			return undefined;
+		}});
+		await h.tools.get("vault_ask")!.execute("a",{items:[{id:"a"}]},undefined,undefined,h.ctx);
+		expect(h.selectMock).not.toHaveBeenCalled();
 	});
 
 	it("supports session-scoped and persistent vault_exec approval plus /vault trust & untrust", async () => {

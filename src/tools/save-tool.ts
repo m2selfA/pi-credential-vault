@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import type { VaultController } from "../config/controller.js";
 import { VALID_ID, type EphemeralStore } from "../security/ephemeral-store.js";
-import { displayText, requireTerminal } from "../ui/approval-dialog.js";
+import { displayText, requireTerminal, selectVault, vaultSignal } from "../ui/approval-dialog.js";
 
 export function registerSaveTool(pi: ExtensionAPI, controller: VaultController, store: EphemeralStore,
 	onSaved: (ctx:ExtensionContext) => Promise<void>): void {
@@ -19,8 +19,11 @@ export function registerSaveTool(pi: ExtensionAPI, controller: VaultController, 
 		outputSchema:Type.Object({saved:Type.Boolean(),id:Type.String(),backend:Type.String()}),
 		async execute(_call,params,signal,_update,ctx) {
 			requireTerminal(ctx);
+			signal = vaultSignal(controller,ctx,signal);
 			signal?.throwIfAborted();
-			const source = params.id.slice(4), id = params.as ?? source;
+			const request = JSON.stringify(params);
+			const proposal = structuredClone(params);
+			const source = proposal.id.slice(4), id = proposal.as ?? source;
 			const held = store.get(source);
 			if (!params.id.startsWith("tmp:") || !held) throw new Error("Temporary credential expired or unavailable.");
 			if (!VALID_ID.test(id) || id.startsWith("__") || id in Object.prototype) throw new Error("Invalid or reserved destination.");
@@ -29,12 +32,14 @@ export function registerSaveTool(pi: ExtensionAPI, controller: VaultController, 
 				throw new Error("An available age or keychain backend is required.");
 			}
 			if (await backend.get(id)) throw new Error("Credential exists; refusing overwrite.");
-			const metadata = {description:params.description ?? held.entry.description,usageHint:params.usageHint,
-				envVar:params.envVar ?? held.entry.envVar,tags:params.tags,execPolicy:"ask" as const};
-			const title = `Save ${params.id} permanently to ${backend.name} as ${id}?\nMetadata is visible to the model.\n${displayText(JSON.stringify(metadata))}`;
-			if (await ctx.ui.select(title,["Deny","Save credential"],{signal}) !== "Save credential") throw new Error("Save denied.");
+			const metadata = {description:proposal.description ?? held.entry.description,usageHint:proposal.usageHint,
+				envVar:proposal.envVar ?? held.entry.envVar,tags:proposal.tags,execPolicy:"ask" as const};
+			const title = `Save ${proposal.id} permanently to ${backend.name} as ${id}?\nMetadata is visible to the model.\n${displayText(JSON.stringify(metadata))}`;
+			if (await selectVault(controller,ctx,title,["Deny","Save credential"],signal) !== "Save credential") throw new Error("Save denied.");
 			signal?.throwIfAborted();
-			if (store.get(source)?.keyId !== held.keyId || backend !== controller.getBackend()) throw new Error("Credential or backend changed.");
+			if (request !== JSON.stringify(params) || store.get(source)?.keyId !== held.keyId || backend !== controller.getBackend()) {
+				throw new Error("Save request, credential or backend changed.");
+			}
 			let created: boolean;
 			try { created = await backend.createIfAbsent(id,{...held.entry,...metadata}); }
 			catch { throw new Error("Save could not be verified. Inspect the vault before retrying. Temporary key retained."); }

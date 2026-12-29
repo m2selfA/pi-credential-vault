@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Require a Pi terminal for pending approvals. Invalidate stale branch decisions, recheck commands and settings, and defer trust writes until credentials have been revalidated. `untrust --all` also clears entry-level `auto`.
+- Add masked `vault_ask`, `vault_forget`, `/vault forget`, protected per-branch recovery and optional `vault_exec.stdinCredential` (UTF-8 + EOF). `/vault add` uses masked interactive entry.
+- Add `vault_save` with explicit persistent-store approval, cooperative write locks, no-overwrite checks and read-back. Preserve native registry method binding when reloading.
+- Add explicit non-shell tool references, `vault_grant`, `vault_revoke`, `/vault revoke`, `vault_list.source` and opt-in `.env` / 1Password locators. Restrict internal helper environments and warn if Git ignore status is uncertain.
+- Reject changed input and save requests. Reject undeclared execution bindings; only `stdinCredential` selects stdin.
+- Filter known secrets from completed tool results, supported shell logs and new model context. Document residual exposure and offline runtime validation in the README.
+
 ## [1.1.0]
 
 - Add multi-tier `vault_exec` approval persistence: interactive `Allow once` / `Allow for this session` / `Always allow (remember permanently)` / `Deny` selector, global `execApproval` (`"ask" | "always" | "auto"`) and `trustedExecCredentials` settings, per-credential `execPolicy` (`"ask" | "auto"`), and `/vault trust` / `/vault untrust` commands.

@@ -4,7 +4,7 @@ import { Type } from "typebox";
 import type { VaultController } from "../config/controller.js";
 import type { Resolution } from "../services/credential-resolver.js";
 import { ExternalSources } from "../services/external-sources.js";
-import { displayText, requireTerminal } from "../ui/approval-dialog.js";
+import { displayText, requireTerminal, selectVault, vaultSignal } from "../ui/approval-dialog.js";
 
 interface Grant { root:string; expiresAt:number; epoch:number }
 export class ExternalGrants {
@@ -41,14 +41,17 @@ export class ExternalGrants {
 	}
 	async grant(id:string, ctx:ExtensionContext,signal?:AbortSignal): Promise<number> {
 		requireTerminal(ctx);
+		signal = vaultSignal(this.controller,ctx,signal);
 		this.refresh();
 		const epoch = this.epoch, root = realpathSync(ctx.cwd);
 		const info = await this.provider.describe(id,root);
 		const minutes = this.config.ephemeralLifetimeMinutes ?? 15;
+		signal.throwIfAborted();
+		if (info.warning) ctx.ui.notify(displayText(`${info.locator}: ${info.warning}`),"warning");
 		const title = [`Grant ${id} for ${minutes} minutes?`,info.locator,root,
-			...(info.locator.startsWith("op://") ? [`Account: ${this.config.externalSources?.onePassword?.account}`] : []),
+			...(info.locator.startsWith("op://") ? [`Account: ${this.config.externalSources?.onePassword?.account}`,`CLI: ${this.config.externalSources?.onePassword?.executable}`] : []),
 			info.warning ?? "", "Each use still needs approval. No value is stored in the session."].filter(Boolean).map(displayText).join("\n");
-		if (await ctx.ui.select(title,["Deny","Grant access"],{signal}) !== "Grant access") throw new Error("External grant denied.");
+		if (await selectVault(this.controller,ctx,title,["Deny","Grant access"],signal) !== "Grant access") throw new Error("External grant denied.");
 		signal?.throwIfAborted();
 		this.refresh();
 		if (epoch !== this.epoch || root !== realpathSync(ctx.cwd)) throw new Error("Grant context changed.");

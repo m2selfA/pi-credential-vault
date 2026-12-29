@@ -52,6 +52,7 @@ import {
 } from "./parse-args.js";
 
 import type { ExternalGrants } from "../tools/external-tools.js";
+import { vaultSignal } from "../ui/approval-dialog.js";
 import { askMasked } from "../ui/secret-dialog.js";
 import type { EphemeralStore } from "../security/ephemeral-store.js";
 import { redactions } from "../security/redaction-registry.js";
@@ -106,7 +107,7 @@ export function registerVaultCommand(
 					{
 						value: "trust --all",
 						label: "--all",
-						description: "Set global execApproval to auto (no prompts)",
+						description: "Allow stored environment bindings unless an entry requires approval",
 					},
 					{
 						value: "trust --mode auto",
@@ -272,6 +273,9 @@ async function handleShow(
 	const lines = [
 		`Backend: ${config.backend} [${statusLabel}]`,
 		`Prompt context injection: ${config.injectPromptContext !== false ? "enabled" : "disabled"}`,
+		`New temporary credentials / grants: ${config.ephemeralLifetimeMinutes ?? 15} minutes`,
+		`Reference tools: ${config.enablePlaceholderSubstitution ? config.referenceTools?.join(", ") || "none" : "disabled"}`,
+		"Temporary, external and stdin bindings require approval on each use.",
 		`vault_exec approval: ${config.execApproval ?? "ask"}${trustedList.length > 0 ? ` (trusted: ${trustedList.join(", ")})` : ""}`,
 	];
 
@@ -854,6 +858,7 @@ async function handleAdd(
 	rawArgs: readonly string[],
 	ctx: ExtensionCommandContext,
 ): Promise<void> {
+	const signal = vaultSignal(controller,ctx);
 	const status = await controller.getBackendStatus();
 	if (!status.available) {
 		ctx.ui.notify(
@@ -914,10 +919,10 @@ async function handleAdd(
 
 	if (!secretValue) {
 		if (!ctx.hasUI) {
-			ctx.ui.notify("Missing secret value (--value or --key).", "warning");
+			ctx.ui.notify("Masked credential entry requires a TUI. Do not paste secrets into chat.", "warning");
 			return;
 		}
-		secretValue = (await askMasked(ctx,[id],"Save to persistent vault"))?.[0];
+		secretValue = (await askMasked(controller,ctx,[id],"Save to persistent vault",signal))?.[0];
 		if (!secretValue) return;
 	}
 
@@ -987,6 +992,7 @@ async function handleAdd(
 					...(execPolicy ? { execPolicy } : {}),
 				};
 
+	signal.throwIfAborted();
 	await controller.getBackend().set(id, entry);
 	ctx.ui.notify(
 		`Stored "${id}" (${entry.type})${description ? `: ${description}` : "."}`,
@@ -1074,7 +1080,7 @@ async function handleTrust(
 			execApproval: "auto",
 		});
 		ctx.ui.notify(
-			'Set global vault_exec approval mode to "auto" (all credentials allowed without prompting unless entry sets execPolicy="ask").',
+			'Set global vault_exec approval mode to "auto" (stored environment bindings only; entry-level ask still wins).',
 			"info",
 		);
 		return;
@@ -1125,7 +1131,7 @@ async function handleTrust(
 			continue;
 		}
 		if (entry.execPolicy === "ask") {
-			await backend.set(id, withUpdatedMetadata(entry, { execPolicy: "auto" }));
+			await backend.set(id, withUpdatedMetadata(entry, { execPolicy: null }));
 		}
 		trusted.push(id);
 	}
@@ -1154,15 +1160,28 @@ async function handleUntrust(
 
 	if (flags.all === true) {
 		sessionApprovedExecIds?.clear();
-		controller.setConfig({
-			...controller.getConfig(),
-			execApproval: "ask",
-			trustedExecCredentials: [],
-		});
-		ctx.ui.notify(
-			'Reset global vault_exec approval to "ask" and cleared trusted credential list.',
-			"info",
-		);
+		// A legacy entry may itself carry "auto". Keep all prompts mandatory
+		// until the backend has confirmed removal of every such override.
+		controller.setConfig({ ...controller.getConfig(), execApproval: "always", trustedExecCredentials: [] });
+		const guarded = controller.getConfig();
+		const backend = controller.getBackend();
+		try {
+			if (!(await backend.check()).available || backend.name !== guarded.backend) throw new Error();
+			for (const id of await backend.list()) {
+				const entry = await backend.get(id);
+				if (!entry) throw new Error();
+				if (entry.execPolicy !== "auto") continue;
+				await backend.set(id, withUpdatedMetadata(entry, { execPolicy: null }));
+				const actual = await backend.get(id);
+				if (!actual || actual.execPolicy === "auto") throw new Error();
+			}
+		} catch {
+			ctx.ui.notify("Could not verify every revocation. Strict approval remains required; check the backend before retrying.","error");
+			return;
+		}
+		if (controller.getConfig() !== guarded) throw new Error("Policy changed during revocation. Check /vault show.");
+		controller.setConfig({ ...guarded, execApproval: "ask" });
+		ctx.ui.notify("Reset vault_exec approval to ask; cleared stored, session and entry-level trust.","info");
 		return;
 	}
 
@@ -1192,11 +1211,11 @@ async function handleUntrust(
 	const isGlobalAuto = controller.getConfig().execApproval === "auto";
 	const backend = controller.getBackend();
 	for (const id of ids) {
-		const entry = await backend.get(id).catch(() => undefined);
+		const entry = await backend.get(id);
 		if (!entry) continue;
 		if (isGlobalAuto) {
 			await backend.set(id, withUpdatedMetadata(entry, { execPolicy: "ask" }));
-		} else if (entry.execPolicy !== undefined) {
+		} else if (entry.execPolicy === "auto") {
 			await backend.set(id, withUpdatedMetadata(entry, { execPolicy: null }));
 		}
 	}
@@ -1247,9 +1266,9 @@ function handleHelp(ctx: ExtensionCommandContext): void {
 		"/vault inspect <id>        Show non-secret metadata for a credential",
 		"/vault revoke <ext:id|all> Disable external source grants",
 		"/vault forget <id|all>     Revoke temporary credentials",
-		"/vault add <id> [flags]    Store an api_key or secret with description",
+		"/vault add <id> [flags]    Save a credential via a masked TUI prompt",
 		"/vault remove <id>         Remove a credential from vault",
-		"/vault trust [id|--all]    Skip vault_exec prompts for credential(s) or all",
+		"/vault trust [id|--all]    Trust persistent environment bindings",
 		"/vault untrust [id|--all]  Require vault_exec prompts again",
 		"/vault path                Show config and vault file locations",
 		"/vault help                This message",

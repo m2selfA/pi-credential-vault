@@ -59,7 +59,7 @@ export async function execCommandWithEnv(
 	const mergedEnv: NodeJS.ProcessEnv = { ...process.env };
 	// Do not leak vault identities or CLI session tokens along with a binding.
 	for (const name of Object.keys(mergedEnv)) {
-		if (/^(PI_VAULT_AGE_KEY|OP_SERVICE_ACCOUNT_TOKEN|OP_CONNECT_TOKEN|OP_SESSION_.*)$/i.test(name)) delete mergedEnv[name];
+		if (/^(PI_VAULT_AGE_KEY|OP_SERVICE_ACCOUNT_TOKEN|OP_CONNECT_TOKEN|OP_SESSION(?:_.*)?)$/i.test(name)) delete mergedEnv[name];
 		if (process.platform === "win32" && Object.keys(options.env ?? {}).some(k => name.toUpperCase() === k.toUpperCase())) delete mergedEnv[name];
 	}
 	Object.assign(mergedEnv,options.env);

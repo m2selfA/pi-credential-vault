@@ -20,6 +20,7 @@ import { ExternalGrants, registerExternalTools } from "./tools/external-tools.js
 import { registerTemporaryTools } from "./tools/temporary-tools.js";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerVaultCommand } from "./commands/vault-command.js";
+import { resetVaultScope } from "./ui/approval-dialog.js";
 import { createVaultController } from "./config/controller.js";
 import { formatCredentialPromptSection } from "./entries.js";
 import {
@@ -40,6 +41,7 @@ export default async function vaultExtension(pi: ExtensionAPI): Promise<void> {
 	const temporary = new EphemeralStore(join(getAgentDir(),"pi-vault","ephemeral-keys"),
 		record => pi.appendEntry(ENTRY_TYPE,record));
 	function restoreBranch(ctx: ExtensionContext): void {
+		resetVaultScope(controller);
 		const records = ctx.sessionManager.getBranch().flatMap(e =>
 			e.type === "custom" && e.customType === ENTRY_TYPE ? [e.data] : []);
 		try { temporary.restore(records); }
@@ -225,6 +227,8 @@ export default async function vaultExtension(pi: ExtensionAPI): Promise<void> {
 	pi.on("session_tree", (_event,ctx) => { sessionApprovedExecIds.clear(); restoreBranch(ctx); });
 
 	pi.on("session_shutdown", (event) => {
+		resetVaultScope(controller);
+		temporary.close();
 		sessionApprovedExecIds.clear();
 		// On /reload, ModelRuntime stays alive while extensions reload. Unregister
 		// vault-wrapped providers so the reloaded extension starts cleanly without
@@ -240,7 +244,6 @@ export default async function vaultExtension(pi: ExtensionAPI): Promise<void> {
 				overriddenSet.clear();
 			}
 		}
-		temporary.close();
 		lastContext = undefined;
 	});
 

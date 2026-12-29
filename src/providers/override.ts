@@ -238,12 +238,11 @@ export function releaseVaultOwnedProviders(
 	modelRegistry: Partial<Pick<ModelRegistry, "getRegisteredNativeProvider">>,
 	overridden: Set<string>,
 ): boolean {
-	const getRegisteredNativeProvider = modelRegistry.getRegisteredNativeProvider;
-	if (!getRegisteredNativeProvider) return false;
+	if (!modelRegistry.getRegisteredNativeProvider) return false;
 
 	let changed = false;
 	for (const providerId of overridden) {
-		const current = getRegisteredNativeProvider(providerId);
+		const current = modelRegistry.getRegisteredNativeProvider(providerId);
 		if (current && isWrappedProvider(current)) {
 			pi.unregisterProvider(providerId);
 			changed = true;

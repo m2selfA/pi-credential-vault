@@ -3,7 +3,7 @@ import type { ExternalGrants } from "../tools/external-tools.js";
 import type { VaultController } from "../config/controller.js";
 import { resolveCredential, type Resolution } from "../services/credential-resolver.js";
 import { getPrimarySecretValue } from "../services/vault-service.js";
-import { displayText, requireTerminal } from "../ui/approval-dialog.js";
+import { displayText, requireTerminal, selectVault, vaultSignal } from "../ui/approval-dialog.js";
 import type { EphemeralStore } from "./ephemeral-store.js";
 import { redactions } from "./redaction-registry.js";
 
@@ -54,25 +54,27 @@ export function installReferenceHook(pi: ExtensionAPI,controller: VaultControlle
 			}
 			if (ids.size > 16 || original.length > 4096) throw new Error("Approval too large");
 			requireTerminal(ctx);
-			ctx.signal?.throwIfAborted();
+			const signal = vaultSignal(controller,ctx);
+			signal.throwIfAborted();
 			const plans = new Map<string,Resolution>();
-			for (const id of ids) plans.set(id,await resolveCredential(controller,temporary,id,grants,ctx,ctx.signal));
+			for (const id of ids) plans.set(id,await resolveCredential(controller,temporary,id,grants,ctx,signal));
 			const title = [`Send secrets to ${event.toolName} once?`, `IDs: ${[...ids].join(", ")}`,
 				...Array.from(plans,([id,plan]) => `${id} ${plan.description ?? ""}`),
 				"This tool and later extensions can read these values.",redactions.text(original)].map(displayText).join("\n");
-			if (await ctx.ui.select(title,["Deny","Allow once"],{signal:ctx.signal}) !== "Allow once") {
+			if (await selectVault(controller,ctx,title,["Deny","Allow once"],signal) !== "Allow once") {
 				return {block:true,reason:"Vault reference request denied."};
 			}
 			const values = new Map<string,string>();
 			for (const [id,plan] of plans) {
-				ctx.signal?.throwIfAborted();
+				signal.throwIfAborted();
 				const secret = getPrimarySecretValue(await plan.read());
 				if (!secret) throw new Error("Empty credential");
 				redactions.register(secret);
 				values.set(id,secret);
 			}
 			for (const plan of plans.values()) plan.check();
-			ctx.signal?.throwIfAborted();
+			signal.throwIfAborted();
+			controller.assertSettingsCurrent();
 			if (JSON.stringify(input) !== original || cfg !== controller.getConfig()) throw new Error("Input or policy changed");
 			Object.assign(input,transform(input,id => values.get(id)!));
 		} catch {

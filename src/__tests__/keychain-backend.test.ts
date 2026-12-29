@@ -1,4 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+let testRoot:string;
+vi.mock("@earendil-works/pi-coding-agent",()=>({getAgentDir:()=>testRoot}));
+afterEach(()=>rmSync(testRoot,{recursive:true,force:true}));
 
 const keychainStore = new Map<string, string>();
 
@@ -36,6 +43,7 @@ describe("KeychainBackend", () => {
 	let backend: InstanceType<typeof KeychainBackend>;
 
 	beforeEach(() => {
+		testRoot = mkdtempSync(join(tmpdir(),"pi-vault-kc-"));
 		keychainStore.clear();
 		backend = new KeychainBackend({ service: "test-vault" });
 	});
@@ -106,6 +114,18 @@ describe("KeychainBackend", () => {
 		});
 	});
 
+	it("serializes independent instances of one keychain service",async () => {
+		const other = new KeychainBackend({service:"test-vault"});
+		const results = await Promise.all([backend.createIfAbsent("same",{type:"secret",value:"first"}),other.createIfAbsent("same",{type:"secret",value:"second"})]);
+		expect(results).toEqual([true,false]);
+		expect(await other.get("same")).toMatchObject({value:"first"});
+	});
+	it("does not replace a malformed index or write a partial credential",async () => {
+		keychainStore.set("__provider_index__","{}");
+		await expect(backend.createIfAbsent("new",{type:"secret",value:"only-synthetic"})).rejects.toThrow(/index/i);
+		expect(keychainStore.get("__provider_index__")).toBe("{}");
+		expect(keychainStore.has("new")).toBe(false);
+	});
 	describe("index management", () => {
 		it("lists stored IDs without duplicates", async () => {
 			await backend.set("a", { type: "api_key", key: "1" });

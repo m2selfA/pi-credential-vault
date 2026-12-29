@@ -1,7 +1,8 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, decodeKittyPrintable, isKeyRelease, matchesKey, truncateToWidth,
 	type Component, type Focusable } from "@earendil-works/pi-tui";
-import { displayText, requireTerminal } from "./approval-dialog.js";
+import type { VaultController } from "../config/controller.js";
+import { displayText, requireTerminal, exclusiveDialog, vaultSignal } from "./approval-dialog.js";
 
 const graphemes = new Intl.Segmenter(undefined, {granularity: "grapheme"});
 const BEGIN = "\x1b[200~", END = "\x1b[201~";
@@ -74,16 +75,25 @@ export class SecretDialog implements Component, Focusable {
 	}
 }
 
-const pending = new WeakSet<object>();
-export async function askMasked(ctx: ExtensionContext, labels: string[], title: string,
-	signal = ctx.signal): Promise<string[] | undefined> {
+export async function askMasked(controller: VaultController, ctx: ExtensionContext, labels: string[], title: string,
+	caller?: AbortSignal): Promise<string[] | undefined> {
 	requireTerminal(ctx);
-	if (pending.has(ctx.ui)) throw new Error("A vault input dialog is already active.");
-	if (signal?.aborted) return undefined;
-	pending.add(ctx.ui);
-	try {
-		return await ctx.ui.custom<string[] | undefined>((tui, _theme, _kb, done) =>
+	controller.assertSettingsCurrent();
+	const policy = controller.getConfig();
+	const signal = vaultSignal(controller,ctx,caller);
+	if (signal.aborted) return undefined;
+	return exclusiveDialog(controller, async () => {
+		const values = await ctx.ui.custom<string[] | undefined>((tui, _theme, _kb, done) =>
 			new SecretDialog(labels, title, done, () => tui.requestRender(), signal),
 			{blocked:{kind:"question",message:"Vault credential input"}});
-	} finally { pending.delete(ctx.ui); }
+		if (signal.aborted) { values?.fill(""); return undefined; }
+		try {
+			controller.assertSettingsCurrent();
+			if (policy !== controller.getConfig()) throw new Error("Policy changed during input.");
+			return values;
+		} catch (error) {
+			values?.fill("");
+			throw error;
+		}
+	});
 }

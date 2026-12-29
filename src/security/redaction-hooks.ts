@@ -8,29 +8,40 @@ import { redactions, type RedactionRegistry } from "./redaction-registry.js";
 
 // The SDK passes JSON-like results. Do not call getters or a third-party
 // toJSON, silently skip an uninspectable object, or mutate the caller's object.
-function clean<T>(input: T, registry: RedactionRegistry, generation = registry.generation): T {
+type Shape = "data" | "message" | "blocks" | "block";
+function clean<T>(input: T, registry: RedactionRegistry, generation = registry.generation, shape: Shape = "data"): T {
 	let budget = 200_000;
-	function visit(item: unknown, depth: number): unknown {
+	function field(item:object, key:string): unknown {
+		const prop = Object.getOwnPropertyDescriptor(item,key);
+		if (!prop || !("value" in prop)) throw new Error("Unexpected accessor or missing field");
+		return prop.value;
+	}
+	function visit(item: unknown, depth: number, shape: Shape): unknown {
 		if (--budget < 0 || depth > 64) throw new Error("Result too complex");
 		if (typeof item === "string") return registry.text(item, generation);
 		if (item == null || typeof item === "number" || typeof item === "boolean") return item;
-		if (Array.isArray(item)) return item.map(v => visit(v, depth + 1));
+		if (Array.isArray(item)) {
+			if (item.length > budget) throw new Error("Result too complex");
+			return Array.from({length:item.length},(_,n) => visit(field(item,String(n)),depth+1,shape === "blocks" ? "block" : "data"));
+		}
 		if (typeof item !== "object" || ![null, Object.prototype].includes(Object.getPrototypeOf(item))) {
 			throw new Error("Non-JSON result");
 		}
+		const names = new Set<string>();
 		return Object.fromEntries(Object.keys(item).map(key => {
-			const field = Object.getOwnPropertyDescriptor(item, key);
-			if (!field || !("value" in field)) throw new Error("Unexpected accessor");
-			// Do not corrupt protocol field names, roles, or block discriminators
-			// when a very short secret is also a substring of the wire format.
-			const data = field.value;
-			if ((key === "role" && /^(user|assistant|toolResult|custom|bashExecution)$/.test(data)) ||
-				(key === "type" && /^(text|image|toolCall|thinking)$/.test(data))) return [key, data];
-			const name = /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(key) ? key : registry.text(key, generation);
-			return [name, visit(data, depth + 1)];
+			const data = field(item,key);
+			// Keep the envelope intact even with one-character passwords. Arbitrary
+			// data, including tool arguments, is not part of the wire envelope.
+			const wire = shape === "message" || shape === "block";
+			const name = wire ? key : registry.text(key,generation);
+			if (names.has(name)) throw new Error("Ambiguous redacted result");
+			names.add(name);
+			if (typeof data === "string" && ((shape === "message" && key === "role") ||
+				(shape === "block" && key === "type" && /^(text|image|toolCall|thinking)$/.test(data)))) return [name,data];
+			return [name,visit(data,depth+1,shape === "message" && key === "content" ? "blocks" : "data")];
 		}));
 	}
-	return visit(input, 0) as T;
+	return visit(input, 0, shape) as T;
 }
 
 // Do not give arbitrary tool output a file-write primitive. Match the exact
@@ -96,7 +107,7 @@ export async function cleanToolResult(event: Result, registry: RedactionRegistry
 		if (paths.size > 1) throw new Error("Conflicting files");
 		for (const path of paths) await scrubFile(path, event.toolName, registry);
 		return {
-			content: clean(event.content, registry), details: clean(event.details, registry),
+			content: clean(event.content, registry, registry.generation,"blocks"), details: clean(event.details, registry),
 			structuredContent: clean(event.structuredContent, registry),
 		};
 	} catch {
@@ -118,7 +129,7 @@ export class TranscriptFilter {
 			prefix &&= this.previous[index]?.hash === hash;
 			const generation = prefix ? this.previous[index]!.generation : this.registry.generation;
 			next.push({hash,generation});
-			return message.role === "system" || !generation ? message : clean(message, this.registry, generation);
+			return message.role === "system" || !generation ? message : clean(message, this.registry, generation,"message");
 		});
 		this.previous = next;
 		return result;

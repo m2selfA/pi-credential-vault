@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { helperEnvironment } from "../utils/helper-env.js";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -37,12 +38,14 @@ function osKey(key: Buffer, operation: "Protect" | "Unprotect"): Buffer {
 		`$b=[Convert]::FromBase64String([Console]::In.ReadToEnd()); ` +
 		`[Console]::Write([Convert]::ToBase64String([Security.Cryptography.ProtectedData]::${operation}($b,$null,'CurrentUser')))`;
 	try {
-		const exe = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+		// A fixed installation path only, never a cwd-relative executable or PATH lookup.
+		const modern = join(process.env.ProgramFiles ?? "C:\\Program Files", "PowerShell", "7", "pwsh.exe");
+		const exe = existsSync(modern) ? modern : join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 		const data = execFileSync(exe, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], {
-			input:key.toString("base64"), windowsHide:true, timeout:10000, maxBuffer:16384,
+			env:helperEnvironment("local"), input:key.toString("base64"), windowsHide:true, timeout:10000, maxBuffer:16384,
 			stdio:["pipe","pipe","ignore"], encoding:"utf8",
 		});
-		if (!data) throw new Error();
+		if (!/^[A-Za-z0-9+/]+={0,2}$/.test(data)) throw new Error();
 		return Buffer.from(data,"base64");
 	} catch { throw new Error("Vault key protection failed; refusing a plaintext fallback."); }
 }

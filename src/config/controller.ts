@@ -5,6 +5,7 @@
  * "pi-credential-vault" key, preserving unrelated keys in settings.json.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
@@ -38,21 +39,18 @@ const VALID_EXEC_APPROVALS: ReadonlySet<string> = new Set([
 	"auto",
 ]);
 
-function readSettingsFile(): Record<string, unknown> {
-	const settingsFile = getSettingsFile();
-	try {
-		if (!existsSync(settingsFile)) {
-			return {};
-		}
-		const raw = readFileSync(settingsFile, "utf-8");
-		const parsed: unknown = JSON.parse(raw);
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-			return {};
-		}
-		return parsed as Record<string, unknown>;
-	} catch {
-		return {};
+function readSettingsFile(): Record<string,unknown> {
+	let raw:string;
+	try { raw = readFileSync(getSettingsFile(),"utf-8"); }
+	catch (e) {
+		if ((e as NodeJS.ErrnoException).code === "ENOENT") return {};
+		throw new Error("Cannot read Pi settings. Refusing to assume an empty configuration.");
 	}
+	try {
+		const parsed:unknown = JSON.parse(raw);
+		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string,unknown>;
+	} catch { /* Do not echo fragments of settings.json in JSON parse errors. */ }
+	throw new Error("Invalid Pi settings. Refusing to replace settings.json.");
 }
 
 function writeSettingsFile(settings: Record<string, unknown>): void {
@@ -62,7 +60,7 @@ function writeSettingsFile(settings: Record<string, unknown>): void {
 		mkdirSync(dir, { recursive: true });
 	}
 	const tmpPath = `${settingsFile}.tmp.${process.pid}.${Date.now()}`;
-	writeFileSync(tmpPath, JSON.stringify(settings, null, 2), "utf-8");
+	writeFileSync(tmpPath, JSON.stringify(settings, null, 2), {encoding:"utf-8",mode:0o600,flag:"wx",flush:true});
 	renameSync(tmpPath, settingsFile);
 }
 
@@ -147,6 +145,7 @@ export function normalizeConfig(raw: unknown): VaultConfig {
 // ---------------------------------------------------------------------------
 
 export interface VaultController {
+	assertSettingsCurrent(): void;
 	getConfig(): VaultConfig;
 	setConfig(next: VaultConfig): void;
 	getBackend(): CredentialBackend;
@@ -160,11 +159,18 @@ export interface VaultController {
 
 export function createVaultController(): VaultController {
 	let config: VaultConfig = DEFAULT_CONFIG;
+	let loadedSettings: unknown;
+	function assertSettingsCurrent(settings = readSettingsFile()): void {
+		if (!isDeepStrictEqual(settings[SETTINGS_KEY],loadedSettings)) {
+			throw new Error("Vault settings changed on disk. Reload Pi before continuing.");
+		}
+	}
 	let backend: CredentialBackend = getPassthroughBackend();
 
 	function loadConfig(): void {
 		const settings = readSettingsFile();
 		const raw = settings[SETTINGS_KEY];
+		loadedSettings = raw;
 		config = normalizeConfig(raw);
 		clearBackendCache();
 		try {
@@ -177,8 +183,11 @@ export function createVaultController(): VaultController {
 	function saveConfig(next: VaultConfig): void {
 		const normalized = normalizeConfig(next);
 		const settings = readSettingsFile();
+		assertSettingsCurrent(settings);
 		settings[SETTINGS_KEY] = normalized;
 		writeSettingsFile(settings);
+		loadedSettings = JSON.parse(JSON.stringify(normalized));
+		assertSettingsCurrent();
 		config = normalized;
 		clearBackendCache();
 		try {
@@ -192,6 +201,7 @@ export function createVaultController(): VaultController {
 	loadConfig();
 
 	return {
+		assertSettingsCurrent,
 		getConfig() {
 			return config;
 		},

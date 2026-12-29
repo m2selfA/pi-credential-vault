@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -59,6 +59,29 @@ describe("AgeBackend", () => {
 			backend = new AgeBackend({ identityPath, vaultPath });
 		});
 
+		it("serializes creation from independent instances and verifies the single winner on disk", async () => {
+			const other = new AgeBackend({identityPath,vaultPath});
+			const results = await Promise.all([backend.createIfAbsent("shared",{type:"secret",value:"first"}),other.createIfAbsent("shared",{type:"secret",value:"second"})]);
+			expect(results).toEqual([true,false]);
+			expect(await new AgeBackend({identityPath,vaultPath}).get("shared")).toMatchObject({value:"first"});
+		});
+		it("observes a second instance updating and removing a cached entry",async () => {
+			await backend.set("rotated",{type:"secret",value:"initial"});
+			expect(await backend.get("rotated")).toMatchObject({value:"initial"});
+			const other = new AgeBackend({identityPath,vaultPath});
+			await other.set("rotated",{type:"secret",value:"updated"});
+			expect(await backend.get("rotated")).toMatchObject({value:"updated"});
+			await other.remove("rotated");
+			expect(await backend.get("rotated")).toBeUndefined();
+		});
+		it("refuses a preexisting storage lock and leaves both lock and data intact", async () => {
+			await backend.set("before",{type:"secret",value:"unchanged"});
+			const initial = readFileSync(vaultPath);
+			mkdirSync(vaultPath+".lock");
+			await expect(backend.createIfAbsent("later",{type:"secret",value:"another"})).rejects.toThrow(/lock/i);
+			expect(readFileSync(vaultPath).equals(initial)).toBe(true);
+			expect(existsSync(vaultPath+".lock")).toBe(true);
+		});
 		it("returns undefined for missing entry", async () => {
 			expect(await backend.get("nonexistent")).toBeUndefined();
 		});

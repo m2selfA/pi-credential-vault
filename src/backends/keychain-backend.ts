@@ -9,6 +9,10 @@
  * Each credential is stored as a JSON-serialized CredentialEntry
  * under a service/account pair.
  */
+import { createHash } from "node:crypto";
+import { join } from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { withStorageLock } from "./write-lock.js";
 import { normalizeCredentialEntry, stampCredentialEntry } from "../entries.js";
 import type {
 	BackendStatus,
@@ -29,7 +33,6 @@ const INDEX_ACCOUNT = "__provider_index__";
 export class KeychainBackend implements CredentialBackend {
 	readonly name = "keychain";
 	private readonly service: string;
-	private writeChain: Promise<void> = Promise.resolve();
 
 	constructor(config?: KeychainBackendConfig) {
 		this.service = config?.service ?? DEFAULT_SERVICE;
@@ -40,12 +43,8 @@ export class KeychainBackend implements CredentialBackend {
 	}
 
 	private enqueue<T>(fn: () => Promise<T>): Promise<T> {
-		const next = this.writeChain.then(fn, fn);
-		this.writeChain = next.then(
-			() => undefined,
-			() => undefined,
-		);
-		return next;
+		const id = createHash("sha256").update(this.service.toLowerCase()).digest("hex");
+		return withStorageLock(join(getAgentDir(),"pi-vault",`keychain-${id}.lock`),fn);
 	}
 
 	// -----------------------------------------------------------------------
@@ -55,16 +54,13 @@ export class KeychainBackend implements CredentialBackend {
 	private async getIndex(): Promise<string[]> {
 		const kc = await this.loadKeychain();
 		const raw = await kc.getPassword(this.service, INDEX_ACCOUNT);
-		if (!raw) {
-			return [];
+		if (raw == null) return [];
+		let parsed:unknown;
+		try { parsed = JSON.parse(raw); } catch { throw new Error("Invalid keychain index."); }
+		if (!Array.isArray(parsed) || !parsed.every(id => typeof id === "string" && id && id !== INDEX_ACCOUNT)) {
+			throw new Error("Invalid keychain index.");
 		}
-		const parsed: unknown = JSON.parse(raw);
-		if (!Array.isArray(parsed)) {
-			return [];
-		}
-		return parsed.filter(
-			(item: unknown): item is string => typeof item === "string",
-		);
+		return parsed;
 	}
 
 	private async setIndex(ids: string[]): Promise<void> {
@@ -105,6 +101,8 @@ export class KeychainBackend implements CredentialBackend {
 	async set(id: string, entry: CredentialEntry): Promise<void> {
 		return this.enqueue(async () => {
 			const kc = await this.loadKeychain();
+			if (id === INDEX_ACCOUNT) throw new Error("Reserved keychain index account.");
+			await this.getIndex();
 			const existing = await this.get(id);
 			const stamped = stampCredentialEntry(entry, existing);
 			await kc.setPassword(this.service, id, JSON.stringify(stamped));
@@ -115,7 +113,7 @@ export class KeychainBackend implements CredentialBackend {
 	async createIfAbsent(id: string, entry: CredentialEntry): Promise<boolean> {
 		return this.enqueue(async () => {
 			const kc = await this.loadKeychain();
-			if (id === INDEX_ACCOUNT || await kc.getPassword(this.service,id) != null) return false;
+			if (id === INDEX_ACCOUNT || (await this.getIndex()).includes(id) || await kc.getPassword(this.service,id) != null) return false;
 			const next = JSON.stringify(stampCredentialEntry(entry));
 			await kc.setPassword(this.service,id,next);
 			await this.addToIndex(id);
@@ -129,6 +127,8 @@ export class KeychainBackend implements CredentialBackend {
 	async remove(id: string): Promise<void> {
 		return this.enqueue(async () => {
 			const kc = await this.loadKeychain();
+			if (id === INDEX_ACCOUNT) throw new Error("Reserved keychain index account.");
+			await this.getIndex();
 			try {
 				await kc.deletePassword(this.service, id);
 			} catch {

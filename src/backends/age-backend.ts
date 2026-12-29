@@ -17,7 +17,9 @@ import {
 	renameSync,
 	writeFileSync,
 } from "node:fs";
+import { withStorageLock } from "./write-lock.js";
 import { homedir } from "node:os";
+import { isDeepStrictEqual } from "node:util";
 import { dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { normalizeCredentialEntry, stampCredentialEntry } from "../entries.js";
@@ -54,10 +56,8 @@ export class AgeBackend implements CredentialBackend {
 	private readonly identityPath: string;
 	private readonly extraRecipients: readonly string[];
 
-	/** In-memory cache; cleared on write. */
-	private cache: VaultData | undefined;
-	/** Serializes read-modify-write operations within the instance. */
-	private writeChain: Promise<void> = Promise.resolve();
+	/** Only reuse decrypted data while the exact ciphertext remains in place. */
+	private cache?: { bytes:Buffer; data:VaultData };
 
 	constructor(config?: AgeBackendConfig) {
 		this.vaultPath = config?.vaultPath
@@ -184,16 +184,15 @@ export class AgeBackend implements CredentialBackend {
 	// -----------------------------------------------------------------------
 
 	private async readVault(): Promise<VaultData> {
-		if (this.cache) {
-			return this.cache;
+		let ciphertext: Buffer;
+		try { ciphertext = readFileSync(this.vaultPath); }
+		catch (err) {
+			this.cache = undefined;
+			if ((err as NodeJS.ErrnoException).code === "ENOENT") return Object.create(null);
+			throw err;
 		}
-
-		if (!existsSync(this.vaultPath)) {
-			this.cache = {};
-			return this.cache;
-		}
-
-		const ciphertext = readFileSync(this.vaultPath);
+		if (this.cache?.bytes.equals(ciphertext)) return this.cache.data;
+		this.cache = undefined;
 		const plaintext = await this.decrypt(new Uint8Array(ciphertext));
 		const parsed: unknown = JSON.parse(plaintext);
 
@@ -208,8 +207,8 @@ export class AgeBackend implements CredentialBackend {
 			data[id] = normalized;
 		}
 
-		this.cache = data;
-		return this.cache;
+		this.cache = { bytes:ciphertext, data };
+		return data;
 	}
 
 	private async writeVault(data: VaultData): Promise<void> {
@@ -221,7 +220,7 @@ export class AgeBackend implements CredentialBackend {
 			mkdirSync(dir, { recursive: true, mode: 0o700 });
 		}
 		const tmpPath = `${this.vaultPath}.tmp.${process.pid}.${Date.now()}`;
-		writeFileSync(tmpPath, ciphertext, { mode: 0o600 });
+		writeFileSync(tmpPath, ciphertext, { mode: 0o600, flag:"wx", flush:true });
 		renameSync(tmpPath, this.vaultPath);
 		try {
 			chmodSync(this.vaultPath, 0o600);
@@ -229,16 +228,11 @@ export class AgeBackend implements CredentialBackend {
 			// Best-effort on filesystems without POSIX chmod semantics
 		}
 
-		this.cache = { ...data };
+		this.cache = undefined;
 	}
 
 	private enqueue<T>(fn: () => Promise<T>): Promise<T> {
-		const next = this.writeChain.then(fn, fn);
-		this.writeChain = next.then(
-			() => undefined,
-			() => undefined,
-		);
-		return next;
+		return withStorageLock(`${this.vaultPath}.lock`,fn);
 	}
 
 	// -----------------------------------------------------------------------
@@ -270,7 +264,7 @@ export class AgeBackend implements CredentialBackend {
 			// Read the encrypted file again; the in-memory copy is not proof of a write.
 			this.cache = undefined;
 			const actual = (await this.readVault())[id];
-			if (entry.type !== "secret" || actual?.type !== "secret" || actual.value !== entry.value || actual.execPolicy !== entry.execPolicy) {
+			if (!actual || !isDeepStrictEqual(actual, normalizeCredentialEntry(stamped))) {
 				throw new Error("Age read-back failed. Inspect the vault before retrying.");
 			}
 			return true;

@@ -5,7 +5,7 @@ Managed credential vault extension for [Pi](https://pi.dev) with built-in `age`,
 ## Features
 
 - **Pluggable storage backends**:
-  - `age` (default): encrypted JSON file (`~/.pi/agent/vault.age.json`) powered by `age-encryption`, safe to commit or sync.
+  - `age` (default): an encrypted JSON vault (`~/.pi/agent/vault.age.json`) powered by `age-encryption`. Protect both the file and the separate identity. Do not commit keys, authentication files or session artifacts.
   - `keychain`: OS native credential store via `cross-keychain` (macOS Keychain, Linux Secret Service, Windows Credential Manager).
   - `passthrough`: compatible with Pi's native `~/.pi/agent/auth.json` plus a `vault-metadata.json` sidecar for descriptions and non-provider secrets.
 - **Credential descriptions & selection guidance**:
@@ -16,9 +16,12 @@ Managed credential vault extension for [Pi](https://pi.dev) with built-in `age`,
   - Wraps managed built-in providers and custom `models.json` providers via `pi.registerProvider(provider)`, preserving chat/image/classifier models, `models.json` overrides, headers, and OAuth refresh.
   - Resolves credentials from the vault even when `auth.json` has been pruned.
 - **Agent tools**:
-  - `vault_list` — search/list stored credentials with descriptions, usage hints, tags, target env vars, and available LLM models (no secret values returned).
+  - `vault_list` — filter `source` by `all` (default), `vault`, `ephemeral` or `external`. The persistent backend's `available` field does not indicate whether temporary or external references exist.
+  - `vault_ask` / `vault_forget` — collect secrets in a masked Pi terminal component; return or revoke temporary `tmp:` IDs.
+  - `vault_save` — offer to copy one active temporary secret into `age` or `keychain` with explicit user approval. Never accepts the value itself.
+  - `vault_grant` / `vault_revoke` — grant or revoke short-lived access to configured `ext:` locators. A grant is not approval to run a command.
   - `vault_describe` — set or update a credential's `description`, `usageHint`, `tags`, or `envVar` without changing its secret payload.
-  - `vault_exec` — run a shell command with selected vault credential(s) injected into child environment variables, with automatic secret redaction in stdout/stderr and configurable approval (`Allow once` / `Allow for this session` / `Always allow` / `/vault trust`).
+  - `vault_exec` — bind selected IDs to child environment variables or a single stdin stream. Output passes through redaction. The tool is not a shell sandbox or an interactive terminal.
   - `vault_use_provider` — switch Pi's active provider/model based on the credential best suited to the task.
 - **`/vault` slash commands** for interactive and scripted management.
 
@@ -42,6 +45,25 @@ Managed credential vault extension for [Pi](https://pi.dev) with built-in `age`,
 /vault show
 /vault verify
 ```
+
+## Asking without pasting into chat
+
+1. Use the interactive Pi TUI. Tell the agent the purpose and service, **not** the password. It should check `vault_list`, use an existing ID if possible, or ask via `vault_ask`.
+2. Check the request before entering a value in the **Pi Vault** dialog. Tab/Shift+Tab change fields; Enter submits; blank skips a field; Esc cancels all. Bracketed paste strips one final line ending. Embedded control characters or oversize input cancel capture. Avoid plaintext `--value`/`--key` flags: legacy scripted calls still accept them, but command history may retain them.
+3. The agent receives a `tmp:` ID, inferred environment name and expiry, not the supplied text. Inspect the directory, full command, destinations and binding names before allowing a use. If a client reads a password from stdin, choose `stdinCredential`; otherwise use a documented environment variable. Only approve a program you trust.
+4. `/vault forget tmp:registry` revokes that temporary key. Alternatively `vault_save` can propose a *new* permanent ID with `execPolicy: "ask"`. Denials leave the temporary ID alone. A verified save retires it. After an ambiguous write error, inspect the backend before retrying.
+
+Example **tool inputs** (not shell commands). Use the ID actually returned by `vault_ask`; the client below is illustrative.
+
+```json
+{
+  "vault_ask": {"items": [{"id": "registry", "envVar": "REGISTRY_TOKEN"}], "reason": "Authenticate the registry client"},
+  "vault_exec": {"command": "example-client login --password-stdin", "stdinCredential": "tmp:registry"},
+  "vault_save": {"id": "tmp:registry", "as": "registry-work", "description": "Work registry"}
+}
+```
+
+`stdinCredential` sends the exact UTF-8 bytes then EOF, **no extra newline**. It does not also bind that value to the environment unless explicitly requested. This does not answer `/dev/tty`, interactive SSH, MFA or arbitrary mid-command prompts. A trusted CLI may persist its own credentials. A child and its descendants can access injected data. No credential is exported to Pi's parent environment by these flows.
 
 ## Configuration
 
@@ -72,12 +94,54 @@ Settings live under the `pi-credential-vault` key in `~/.pi/agent/settings.json`
 | `managedProviders` | `"all" \| string[]` | `"all"` | Which LLM provider IDs are vault-managed |
 | `excludeProviders` | `string[]` | `[]` | Providers left to native Pi or other extensions (e.g. `pi-multicodex`) |
 | `injectPromptContext` | `boolean` | `true` | Inject non-secret credential summaries into `before_agent_start` |
-| `execApproval` | `"ask" \| "always" \| "auto"` | `"ask"` | `vault_exec` prompt mode (`ask` skips trusted/session creds, `always` always prompts, `auto` skips unless entry sets `ask`) |
-| `trustedExecCredentials` | `string[]` | `[]` | Credential IDs permanently trusted for `vault_exec` without prompting |
+| `execApproval` | `"ask"` / `"always"` / `"auto"` | `"ask"` | Stored environment bindings only. `ask` skips session/trusted/entry-auto; `always` always asks; `auto` skips unless entry policy is `ask`. |
+| `ephemeralLifetimeMinutes` | integer 1–1440 | `15` | Lifetime for new temporary keys and external grants. Expired keys are unusable. |
+| `enablePlaceholderSubstitution` | boolean | `true` | A named tool must **also** be explicitly permitted, and each use confirmed. |
+| `referenceTools` | string array | `[]` | Exact names of reviewed non-shell tools. No wildcard; none enabled by default. |
+| `externalSources` | object | absent | Explicit locator catalog only; see below. |
+| `trustedExecCredentials` | `string[]` | `[]` | Stored environment bindings only; does not override `always` or entry `ask` |
 | `age.vaultPath` | `string` | `~/.pi/agent/vault.age.json` | Encrypted vault path |
 | `age.identityPath` | `string` | `~/.config/pi-vault/age.txt` | Age identity file (or `PI_VAULT_AGE_KEY` env var) |
 | `age.recipients` | `string[]` | `[]` | Additional age recipients |
 | `keychain.service` | `string` | `"pi-credential-vault"` | OS keychain service name |
+
+## Approval and recovery boundaries
+
+- If approval is required, only `ctx.mode === "tui"` **and** `ctx.hasUI` can authorize it. RPC, print, JSON and background contexts cannot substitute for a person. This check is mandatory; there is no `failClosedWithoutUI: false` opt-out. Do not turn on global `auto` to handle a missing dialog. Temporary, external and stdin bindings always require individual confirmation. `vault_describe` cannot relax a policy. Permanent trust is for a credential ID across future commands, not just the command shown.
+- `/vault untrust --all` clears session and settings trust and removes explicit `auto` entries in the active backend. If the backend cannot be checked, mandatory approval remains in force. Session approvals and external grants clear on branch changes, reload and shutdown. If Vault settings change on disk, reload before granting or using credentials. No additional daemon is required.
+- A `pi-vault-ephemeral-v1` custom entry stores AES-256-GCM ciphertext. Each record uses a distinct key under `<agentDir>/pi-vault/ephemeral-keys/` (owner-only POSIX permissions, Windows CurrentUser DPAPI). Only valid records on the active session branch are restored. A fork sharing an inherited entry shares its key and revocation. The TTL is checked on use. Inactive hosts have no sweeper until the next startup; expiry is not a promise of physical erasure. Keep backups and account access protected.
+- `vault_save` refuses `passthrough` (which uses plaintext sidecars), existing IDs and unreadable storage. Age checks the encrypted file on read-back; keychain checks the item and index. Cooperating writers use `<vaultPath>.lock` or a per-service lock under `<agentDir>/pi-vault/`. A stale lock stops writes. Verify ownership, other writers and the stored result before recovery. These locks do not protect against unrelated programs, legacy writers, or keychain users configured with another agent directory.
+
+## References and external sources
+
+Reserve `tmp:` and `ext:` for temporary and external IDs; use unprefixed IDs for persistent entries. A reference in an allowed tool's string argument looks like `{{vault:tmp:registry}}`. Use `\{{vault:ID}}` for literal text (double the backslash in JSON). Substitution is single-pass and requires a fresh decision even for a trusted credential. Missing, invalid, revoked or expired IDs block the call. Do **not** put references into CLI text, file editing tools or general-purpose routers. The selected tool, later hooks and downstream systems can see the expanded argument. A tool name is not an endpoint restriction.
+
+Example opt-in configuration under the `pi-credential-vault` settings key. Replace the illustrative account, tool and executable path; omit sources you do not use. Only add a reviewed, narrowly scoped tool after verifying how it handles arguments, logs, errors and redirects.
+
+```json
+{
+  "referenceTools": ["reviewed_internal_header_tool"],
+  "externalSources": {
+    "dotenv": [{"id": "local", "file": ".env.local", "key": "DEMO_TOKEN"}],
+    "onePassword": {
+      "executable": "C:/Program Files/1Password CLI/op.exe",
+      "account": "example.1password.com",
+      "vaults": ["Team"],
+      "items": [{"id": "registry", "reference": "op://Team/Registry/password", "envVar": "REGISTRY_TOKEN"}]
+    }
+  }
+}
+```
+
+- `vault_list({source:"external"})` shows locator metadata, not values. `vault_grant({id:"ext:local"})` binds access to the active session and resolved directory. Use the returned ID in `vault_exec` or an approved reference. Every use reads the current value. Missing data is an error, never a fallback to a previous value. `/vault revoke ext:local` revokes only the grant. Remove the source at its origin to revoke other clients.
+- `.env` files are not auto-discovered. Configured paths are relative to Pi's current directory, restricted to `.env` or `.env.*` names, and read without shell evaluation. Symlinks, hard links, invalid UTF-8 and files above 1 MiB are rejected. An uncertain Git-ignore status is displayed as a warning, not proof the file is safe.
+- 1Password uses an explicit absolute CLI path, account and vault allowlist. It uses [`op read --no-newline`](https://developer.1password.com/docs/cli/reference/commands/read/) with CLI caching disabled; [OTP references](https://developer.1password.com/docs/cli/secret-reference-syntax/) can end in `?attribute=otp`. Use a trusted CLI installed outside the project and sign in outside Pi. The helper inherits platform paths, signed-in session settings, proxy and TLS settings, not the full parent environment. Connect and service-account modes are unsupported: `OP_CONNECT_HOST`, `OP_CONNECT_TOKEN` or `OP_SERVICE_ACCOUNT_TOKEN` block reads rather than falling back to another account. Invalid fields, duplicate aliases or invalid restrictions disable the catalog. Use locators only, never values or tokens in settings.
+
+## What filtering protects
+
+`vault_exec` redacts its returned stdout/stderr. For **known** values, `tool_result` also cleans content, details and structured results. It can scrub a single validated SDK shell log (`pi-bash-…log` or `pi-powershell-…log`, up to 16 MiB) after completion. Unverifiable output is withheld, not evidence the original file was erased. The context hook skips system messages and preserves previously sent prefixes by redaction generation. Keep IDs, descriptions, locators, tags, commands and paths non-secret. They may be shown to the model.
+
+Patterns cover literal values and, from eight code points, common JSON, percent, hex, base64 and base64url forms. Short values receive literal matching only. Redaction patterns can retain sensitive strings in this process even after revocation. Filtering does **not** cover every transform, split stream, partial update, clipboard, original user input, already recorded session, arbitrary file, other extension or network transfer. It is not a sandbox. If a secret has been pasted in chat, rotate it rather than relying on this filter.
 
 ## Provider ownership
 
@@ -100,7 +164,9 @@ The vault currently supplies credentials through its own provider wrapper. A tra
 | `/vault export [target]` | Export credentials (including descriptions) to another backend or rewrite current |
 | `/vault describe [id] [flags]` | View or set `description`, `usageHint` (`--when`), `--tags`, `--env` |
 | `/vault inspect <id>` | Show full non-secret metadata for a credential |
-| `/vault add <id> [flags]` | Store an `api_key` or `secret` with `--value`, `--desc`, `--when`, `--tags`, `--env` |
+| `/vault add <id> [flags]` | Save an `api_key` or `secret` through masked TUI entry. Set metadata with `--desc`, `--when`, `--tags`, `--env`. |
+| `/vault forget <id or all>` | Revoke temporary credentials on the active branch, not persistent records. |
+| `/vault revoke <ext:id or all>` | Drop grants, not the original external credentials. |
 | `/vault remove <id>` | Remove a stored credential from the vault |
 | `/vault trust [id\|--all\|--mode ...]` | Trust credential(s) permanently or set global `execApproval` mode |
 | `/vault untrust [id\|--all]` | Restore `vault_exec` confirmation prompts |
@@ -127,14 +193,15 @@ Each entry stored in the vault supports:
   - Pi 1.6 native `Provider` wrappers (`pi.registerProvider`) replacing the removed `getModels()` / `getOAuthProvider()` hooks;
   - prompt-context injection plus `vault_list` / `vault_describe` / `vault_exec` / `vault_use_provider` tools;
   - layered `vault_exec` approval (`execApproval`, `trustedExecCredentials`, per-entry `execPolicy`).
-- Pi baseline verified locally: Pi `1.6.0` packages (`@earendil-works/pi-ai`, `pi-coding-agent`, `pi-tui`). Nothing here was validated against other Pi majors.
+- Design reference: [`@ian-pascoe/pi-secret` at `710df9bd`](https://github.com/ian-pascoe/pi-extensions/tree/710df9bd6618ad9517691122e1b07de892bbf1e9/packages/pi-secret). This implementation keeps per-command isolation and opt-in destinations; it does not load that extension or its utility package.
 
 ## Development
 
 ```bash
-npm install
-npm run typecheck
-npm test
+npm ci
 npm run check
+npm run check:runtime
 npm pack --dry-run
 ```
+
+From the development checkout, `check:runtime` uses a disposable agent directory and synthetic data: Pi's loader, reload, a scripted offline model through the real Agent loop, JSONL read-back, a real native shell log, withheld output, stdin, `.env` rotation, revocation, denied and approved saves, and a second reload to check encrypted persistence. Windows explicitly enables PowerShell for the disposable session. A local Node process stands in for `op` to verify argument boundaries, environment isolation, changing values and CLI errors. This is not a test of the 1Password application or an account. Add `--sdk <absolute Pi package root>` to `node scripts/check-pi-runtime.mjs` to exercise a specific installed SDK. For an optional terminal check, use `node scripts/check-pi-runtime.mjs --pty <absolute node-pty module path> [--sdk <Pi root>]`. This drives the actual masked component in a terminal, not desktop UI automation. The approval choices are synthetic. Native keychain, real 1Password and remote model services require their own authorized tests.

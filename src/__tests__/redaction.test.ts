@@ -53,6 +53,27 @@ describe("tool result and transcript protection", () => {
 		expect((await cleanToolResult({toolName:"read", content:[{type:"text", text:"ee"}]}, tiny)).content)
 			.toEqual([{type:"text",text:"[REDACTED][REDACTED]"}]);
 	});
+	it("cleans credentials in data keys while retaining protocol fields", async () => {
+		const local = new RedactionRegistry();
+		local.register("SensitiveIdentifier999");
+		const out = await cleanToolResult({toolName:"example",details:{SensitiveIdentifier999:true},structuredContent:{debug_SensitiveIdentifier999:1}},local);
+		expect(out.details).toEqual({"[REDACTED]":true});
+		expect(out.structuredContent).toEqual({"debug_[REDACTED]":1});
+	});
+	it("withholds a key collision instead of discarding one of the fields",async () => {
+		const local = new RedactionRegistry();
+		local.register("identifier-one");
+		local.register("identifier-two");
+		const result = await cleanToolResult({toolName:"http",details:{"identifier-one":1,"identifier-two":2}},local);
+		expect(result).toMatchObject({isError:true,details:{withheld:true}});
+	});
+	it("never runs an array accessor when handling an arbitrary tool result",async () => {
+		let called = false;
+		const meta:unknown[] = [];
+		Object.defineProperty(meta,0,{enumerable:true,get(){ called = true; return value; }});
+		expect(await cleanToolResult({toolName:"read",details:meta},registry)).toMatchObject({isError:true,details:{withheld:true}});
+		expect(called).toBe(false);
+	});
 	it("never rewrites multiply linked files", async () => {
 		const a = file(), b = file();
 		writeFileSync(a, value, {flag:"wx"});
