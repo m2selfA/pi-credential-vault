@@ -8,6 +8,8 @@
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { redactions } from "../security/redaction-registry.js";
+import { approveExecution, needsApproval } from "../ui/approval-dialog.js";
 import type { VaultController } from "../config/controller.js";
 import { withUpdatedMetadata } from "../entries.js";
 import {
@@ -74,7 +76,7 @@ const VaultDescribeParams = Type.Object({
 			type: "string",
 			enum: ["ask", "auto"],
 			description:
-				'Per-credential vault_exec approval policy ("ask" to always prompt, "auto" to allow without prompting).',
+				'Per-credential vault_exec approval policy ("ask" to require confirmation; only users may enable automatic execution via /vault).',
 		}),
 	),
 });
@@ -182,11 +184,6 @@ export interface VaultToolsOptions {
 	/** Session-level allowlist for vault_exec (cleared on session reset/reload). */
 	sessionApprovedExecIds?: Set<string>;
 }
-
-const CHOICE_ALLOW_ONCE = "Allow once";
-const CHOICE_ALLOW_SESSION = "Allow for this session";
-const CHOICE_ALLOW_ALWAYS = "Always allow (remember permanently)";
-const CHOICE_DENY = "Deny";
 
 export function registerVaultTools(
 	pi: ExtensionAPI,
@@ -324,6 +321,12 @@ export function registerVaultTools(
 				);
 			}
 
+			if (params.execPolicy !== undefined) {
+				if (params.execPolicy !== "ask") {
+					throw new Error("Only the user may relax execution policy with /vault trust.");
+				}
+				sessionApprovedExecIds.delete(params.id);
+			}
 			const updated = withUpdatedMetadata(existing, {
 				description: params.description,
 				usageHint: params.usageHint,
@@ -412,7 +415,7 @@ export function registerVaultTools(
 			const secretsToRedact: Array<{ id: string; value: string }> = [];
 			const summaryLines: string[] = [];
 			const credIdsNeedingPrompt: string[] = [];
-			const requestedIds: string[] = [];
+			const cwd = params.cwd ?? ctx.cwd;
 
 			for (const binding of params.credentials) {
 				const entry = await backend.get(binding.id);
@@ -436,9 +439,9 @@ export function registerVaultTools(
 					}
 				}
 				injectedVars.push(targetVar);
-				requestedIds.push(binding.id);
 
 				for (const secretVal of extractSecretValues(entry)) {
+					redactions.register(secretVal);
 					secretsToRedact.push({ id: binding.id, value: secretVal });
 				}
 
@@ -446,66 +449,23 @@ export function registerVaultTools(
 					`  ${binding.id} -> ${targetVar}${entry.description ? ` (${entry.description})` : ""}`,
 				);
 
-				const needsPrompt = (() => {
-					if (execApproval === "always") return true;
-					if (sessionApprovedExecIds.has(binding.id)) return false;
-					if (entry.execPolicy === "ask") return true;
-					if (entry.execPolicy === "auto") return false;
-					if (execApproval === "auto") return false;
-					if (controller.isExecCredentialTrusted(binding.id)) return false;
-					return true;
-				})();
-
-				if (needsPrompt) {
+				if (needsApproval(execApproval, entry.execPolicy,
+					sessionApprovedExecIds.has(binding.id), controller.isExecCredentialTrusted(binding.id))) {
 					credIdsNeedingPrompt.push(binding.id);
 				}
 			}
 
-			if (ctx.hasUI && credIdsNeedingPrompt.length > 0) {
-				const uniqueIds = [...new Set(credIdsNeedingPrompt)];
-				const header = [
-					"Vault Exec — allow credential injection?",
-					...summaryLines,
-					`Command: ${params.command}`,
-				].join(" | ");
-
-				const choices =
-					execApproval === "always"
-						? [CHOICE_ALLOW_ONCE, CHOICE_DENY]
-						: [
-								CHOICE_ALLOW_ONCE,
-								CHOICE_ALLOW_SESSION,
-								CHOICE_ALLOW_ALWAYS,
-								CHOICE_DENY,
-							];
-				const choice = await ctx.ui.select(header, choices);
-
-				if (choice === CHOICE_ALLOW_SESSION) {
-					for (const id of uniqueIds) {
-						sessionApprovedExecIds.add(id);
-					}
-				} else if (choice === CHOICE_ALLOW_ALWAYS) {
-					// If an entry explicitly had execPolicy: "ask", lift it to "auto" too,
-					// and add all prompted credentials to trustedExecCredentials.
-					for (const id of uniqueIds) {
-						const entry = await backend.get(id);
-						if (entry?.execPolicy === "ask") {
-							await backend.set(
-								id,
-								withUpdatedMetadata(entry, { execPolicy: "auto" }),
-							);
-						}
-					}
-					controller.trustExecCredentials(uniqueIds);
-					await options.onCredentialMutated?.();
-				} else if (choice !== CHOICE_ALLOW_ONCE) {
-					throw new Error("Command cancelled by user.");
-				}
+			if (credIdsNeedingPrompt.length) {
+				await approveExecution(ctx, {
+					controller, ids: [...new Set(credIdsNeedingPrompt)], sessionApprovedExecIds,
+					lines: [...summaryLines, `Directory: ${cwd}`, `Command: ${params.command}`],
+					onceOnly: execApproval === "always", signal, onMutation: options.onCredentialMutated,
+				});
 			}
-
+			signal?.throwIfAborted();
 			const { shell, args } = getShellInvocation(params.command);
 			const result = await execCommandWithEnv(shell, args, {
-				cwd: params.cwd ?? ctx.cwd,
+				cwd,
 				env: injectedEnv,
 				signal,
 				timeoutMs: params.timeoutMs ?? 30_000,

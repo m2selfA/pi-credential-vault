@@ -3,6 +3,7 @@
  * and /vault slash commands.
  */
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
+import { RedactionRegistry } from "../security/redaction-registry.js";
 import { summarizeCredential } from "../entries.js";
 import {
 	getBuiltinProvidersList,
@@ -137,8 +138,7 @@ export function extractSecretValues(entry: CredentialEntry): string[] {
 	} else if (entry.type === "secret") {
 		if (entry.value) secrets.push(entry.value);
 	}
-	// Ignore tiny strings (<4 chars) to avoid corrupting normal output text
-	return secrets.filter((s) => s.length >= 4);
+	return secrets;
 }
 
 /**
@@ -175,13 +175,7 @@ export function redactSecrets(
 	text: string,
 	secrets: ReadonlyArray<{ id: string; value: string }>,
 ): string {
-	let output = text;
-	// Replace longest secrets first to avoid partial match artifacts
-	const sorted = [...secrets].sort((a, b) => b.value.length - a.value.length);
-	for (const { id, value } of sorted) {
-		if (value.length >= 4 && output.includes(value)) {
-			output = output.split(value).join(`[REDACTED:${id}]`);
-		}
-	}
-	return output;
+	const registry = new RedactionRegistry();
+	for (const { id, value } of secrets) registry.register(value, id);
+	return registry.text(text);
 }

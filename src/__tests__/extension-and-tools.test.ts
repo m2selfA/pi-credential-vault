@@ -1,10 +1,10 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
-	ExtensionContext,
+	ExtensionToolContext,
 	RegisteredCommand,
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
@@ -145,7 +145,7 @@ function createFakePiHarness() {
 			},
 			select: selectMock,
 		},
-	} as unknown as ExtensionCommandContext & ExtensionContext;
+	} as unknown as ExtensionCommandContext & ExtensionToolContext;
 
 	return {
 		pi,
@@ -325,6 +325,7 @@ describe("vaultExtension tools, prompt injection, and commands", () => {
 			process.platform === "win32"
 				? 'Write-Output "TOKEN=$env:DEPLOY_TOKEN"'
 				: 'printf "TOKEN=%s\\n" "$DEPLOY_TOKEN"';
+		Object.assign(harness.ctx, { hasUI: true, mode: "tui" });
 		const execRes = await execTool.execute(
 			"call-3",
 			{
@@ -414,9 +415,34 @@ describe("vaultExtension tools, prompt injection, and commands", () => {
 		);
 	});
 
+	it.each([
+		["print", false, "ask"], ["json", false, "always"], ["rpc", true, "ask"], ["tui", false, "always"],
+	] as const)("does not start a command without terminal approval (%s, ui=%s, %s)", async (mode, hasUI, policy) => {
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		const cmd = h.commands.get("vault")!;
+		await cmd.handler("add probe --type secret --value dummy-for-denial", h.ctx);
+		await cmd.handler(`trust --mode ${policy}`, h.ctx);
+		Object.assign(h.ctx, { mode, hasUI });
+		const out = join(tmp, "unexpected-child");
+		const run = h.tools.get("vault_exec")!.execute("denied", {
+			command: 'node -e "require(\'fs\').writeFileSync(\'unexpected-child\',\'x\')"', credentials: [{id: "probe"}],
+		}, undefined, undefined, h.ctx);
+		await expect(run).rejects.toThrow(/terminal approval/i);
+		expect(existsSync(out)).toBe(false);
+		expect(h.selectMock).not.toHaveBeenCalled();
+	});
+
+	it("cannot promote a credential to auto by describing it", async () => {
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		await h.commands.get("vault")!.handler("add probe --type secret --value dummy-for-denial", h.ctx);
+		await expect(h.tools.get("vault_describe")!.execute("raise", { id: "probe", execPolicy: "auto" }, undefined, undefined, h.ctx)).rejects.toThrow(/trust|policy/i);
+	});
+
 	it("supports session-scoped and persistent vault_exec approval plus /vault trust & untrust", async () => {
 		const harness = createFakePiHarness();
-		(harness.ctx as any).hasUI = true;
+		Object.assign(harness.ctx, { hasUI: true, mode: "tui" });
 		await vaultExtension(harness.pi);
 
 		const vaultCmd = harness.commands.get("vault")!;
@@ -474,7 +500,7 @@ describe("vaultExtension tools, prompt injection, and commands", () => {
 
 		// Reload extension fresh (new sessionApprovedExecIds set) -> still skips prompt!
 		const harnessReloaded = createFakePiHarness();
-		(harnessReloaded.ctx as any).hasUI = true;
+		Object.assign(harnessReloaded.ctx, { hasUI: true, mode: "tui" });
 		await vaultExtension(harnessReloaded.pi);
 		const reloadedExec = harnessReloaded.tools.get("vault_exec")!;
 		await reloadedExec.execute(

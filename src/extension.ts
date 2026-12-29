@@ -21,12 +21,15 @@ import {
 	reconcileProvidersFromRegistry,
 	releaseVaultOwnedProviders,
 } from "./providers/override.js";
-import { listCredentialSummaries } from "./services/vault-service.js";
+import { installRedactionHooks } from "./security/redaction-hooks.js";
+import { redactions } from "./security/redaction-registry.js";
+import { extractSecretValues, listCredentialSummaries } from "./services/vault-service.js";
 import { registerVaultTools } from "./tools/vault-tools.js";
 import type { VaultExtensionApi } from "./types.js";
 
 export default async function vaultExtension(pi: ExtensionAPI): Promise<void> {
 	const controller = createVaultController();
+	installRedactionHooks(pi);
 	const overriddenSet = new Set<string>();
 	const sessionApprovedExecIds = new Set<string>();
 	let lastContext: ExtensionContext | undefined;
@@ -86,6 +89,9 @@ export default async function vaultExtension(pi: ExtensionAPI): Promise<void> {
 			const backend = controller.getBackend();
 			const stored = await backend.list();
 			const entries = await Promise.all(stored.map((id) => backend.get(id)));
+			for (const entry of entries) {
+				if (entry) for (const value of extractSecretValues(entry)) redactions.register(value);
+			}
 			const describedCount = entries.filter((entry) =>
 				Boolean(entry?.description),
 			).length;
@@ -178,9 +184,7 @@ export default async function vaultExtension(pi: ExtensionAPI): Promise<void> {
 	// -----------------------------------------------------------------------
 
 	pi.on("session_start", async (event, ctx) => {
-		if (event.reason === "new" || event.reason === "reload") {
-			sessionApprovedExecIds.clear();
-		}
+		sessionApprovedExecIds.clear();
 		lastContext = ctx;
 		const status = await controller.getBackendStatus();
 		await refreshStatusAndProviders(ctx);
@@ -195,7 +199,10 @@ export default async function vaultExtension(pi: ExtensionAPI): Promise<void> {
 
 	// Note: Pi 1.6 fires session_start for startup, reload, new, resume, and fork.
 
+	pi.on("session_tree", () => { sessionApprovedExecIds.clear(); });
+
 	pi.on("session_shutdown", (event) => {
+		sessionApprovedExecIds.clear();
 		// On /reload, ModelRuntime stays alive while extensions reload. Unregister
 		// vault-wrapped providers so the reloaded extension starts cleanly without
 		// stale wrappers.
