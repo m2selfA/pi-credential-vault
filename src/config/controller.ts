@@ -114,6 +114,9 @@ export function normalizeConfig(raw: unknown): VaultConfig {
 
 	return {
 		backend: normalizeBackendType(obj.backend),
+		ephemeralLifetimeMinutes: typeof obj.ephemeralLifetimeMinutes === "number" && Number.isInteger(obj.ephemeralLifetimeMinutes)
+			&& obj.ephemeralLifetimeMinutes >= 1 && obj.ephemeralLifetimeMinutes <= 1440
+			? obj.ephemeralLifetimeMinutes : DEFAULT_CONFIG.ephemeralLifetimeMinutes,
 		managedProviders: normalizeManagedProviders(obj.managedProviders),
 		excludeProviders: normalizeStringArray(obj.excludeProviders),
 		injectPromptContext:

@@ -147,6 +147,8 @@ export interface KeychainBackendConfig {
 export interface VaultConfig {
 	/** Active backend type. Default: age */
 	readonly backend: BackendType;
+	/** Temporary credential lifetime, minutes (1..1440). */
+	readonly ephemeralLifetimeMinutes?: number;
 
 	/**
 	 * Which providers to manage.

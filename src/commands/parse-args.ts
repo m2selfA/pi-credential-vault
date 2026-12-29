@@ -15,6 +15,7 @@ const SUBCOMMANDS = [
 	"describe",
 	"inspect",
 	"add",
+	"forget",
 	"remove",
 	"trust",
 	"untrust",
@@ -193,6 +194,8 @@ export function getSubcommandDescription(cmd: Subcommand): string {
 			return "View or set description, usageHint, tags, and envVar for a credential";
 		case "inspect":
 			return "Show non-secret metadata details for a stored credential";
+		case "forget":
+			return "Revoke temporary credentials and their recovery keys";
 		case "add":
 			return "Add or update an API key or generic secret with description";
 		case "remove":

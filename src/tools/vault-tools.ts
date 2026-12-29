@@ -8,6 +8,8 @@
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import type { EphemeralStore } from "../security/ephemeral-store.js";
+import { resolveCredential } from "../services/credential-resolver.js";
 import { redactions } from "../security/redaction-registry.js";
 import { approveExecution, needsApproval } from "../ui/approval-dialog.js";
 import type { VaultController } from "../config/controller.js";
@@ -22,6 +24,7 @@ import {
 import { execCommandWithEnv, getShellInvocation } from "../utils/shell.js";
 
 const VaultListParams = Type.Object({
+	source: Type.Optional(Type.Union([Type.Literal("all"),Type.Literal("vault"),Type.Literal("ephemeral")])),
 	query: Type.Optional(
 		Type.String({
 			description:
@@ -99,11 +102,8 @@ const VaultExecParams = Type.Object({
 		minLength: 1,
 		description: "Shell command to execute with credential(s) injected as env vars.",
 	}),
-	credentials: Type.Array(VaultExecBindingSchema, {
-		minItems: 1,
-		description:
-			"Credential IDs (and optional target envVar overrides) to inject into the command environment.",
-	}),
+	credentials: Type.Optional(Type.Array(VaultExecBindingSchema, {maxItems:32})),
+	stdinCredential: Type.Optional(Type.String({minLength:1,description:"Credential ID for stdin only, exact UTF-8 then EOF. Never a password literal."})),
 	cwd: Type.Optional(
 		Type.String({
 			description: "Optional working directory (defaults to current session cwd).",
@@ -132,6 +132,8 @@ const VaultUseProviderParams = Type.Object({
 });
 
 const CredentialSummaryOutputSchema = Type.Object({
+	source: Type.Optional(Type.String()),
+	expiresAt: Type.Optional(Type.Number()),
 	id: Type.String(),
 	type: Type.String(),
 	kind: Type.String(),
@@ -180,6 +182,7 @@ async function ensureBackendReady(controller: VaultController): Promise<void> {
 }
 
 export interface VaultToolsOptions {
+	temporary: EphemeralStore;
 	onCredentialMutated?: () => Promise<void>;
 	/** Session-level allowlist for vault_exec (cleared on session reset/reload). */
 	sessionApprovedExecIds?: Set<string>;
@@ -188,12 +191,8 @@ export interface VaultToolsOptions {
 export function registerVaultTools(
 	pi: ExtensionAPI,
 	controller: VaultController,
-	optionsOrCallback?: VaultToolsOptions | (() => Promise<void>),
+	options: VaultToolsOptions,
 ): void {
-	const options: VaultToolsOptions =
-		typeof optionsOrCallback === "function"
-			? { onCredentialMutated: optionsOrCallback }
-			: (optionsOrCallback ?? {});
 	const sessionApprovedExecIds =
 		options.sessionApprovedExecIds ?? new Set<string>();
 	pi.registerTool({
@@ -215,38 +214,24 @@ export function registerVaultTools(
 		},
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const status = await controller.getBackendStatus();
-			if (!status.available) {
-				const payload = {
-					backend: controller.getConfig().backend,
-					available: false,
-					credentials: [],
-				};
-				return {
-					content: [
-						{
-							type: "text",
-							text: `Vault backend "${payload.backend}" is unavailable: ${status.error ?? "unknown error"}.`,
-						},
-					],
-					structuredContent: payload,
-					details: payload,
-					isError: true,
-				};
-			}
-
-			const summaries = await listCredentialSummaries(controller.getBackend(), {
+			const source = params.source ?? "all";
+			const stored = !status.available || source === "ephemeral" ? [] : await listCredentialSummaries(controller.getBackend(), {
 				modelRegistry: ctx.modelRegistry,
 				isProviderManaged: (id) => controller.isProviderManaged(id),
 				isExecTrusted: (id) => controller.isExecCredentialTrusted(id),
-				query: params.query,
-				kind: params.kind,
-				tag: params.tag,
+				query: params.query, kind: params.kind, tag: params.tag,
 			});
+			const temp = source === "vault" || params.kind === "provider" || params.tag ? [] : options.temporary.list()
+				.map(item => ({...item,id:`tmp:${item.id}`,models:undefined,execTrusted:false}))
+				.filter(item => [item.id,item.description,item.envVar].join(" ").toLowerCase().includes(params.query?.toLowerCase() ?? ""));
+			const summaries = [...stored.map(s => ({...s,source:"vault" as const})),...temp];
 
 			const payload = {
 				backend: controller.getConfig().backend,
-				available: true,
+				available: status.available,
 				credentials: summaries.map((s) => ({
+					source: s.source,
+					...("expiresAt" in s ? { expiresAt: s.expiresAt } : {}),
 					id: s.id,
 					type: s.type,
 					kind: s.kind,
@@ -391,7 +376,7 @@ export function registerVaultTools(
 		name: "vault_exec",
 		label: "Vault Exec",
 		description:
-			"Run a shell command with selected credential(s) from Pi Credential Vault injected as environment variables. Secret values stay out of the conversation and are automatically redacted from stdout/stderr.",
+			"Run a command with vault or tmp: IDs via child environment and/or one UTF-8 stdin value followed by EOF. Not a PTY. Known values are masked in returned output.",
 		promptSnippet:
 			"Execute a shell command with specific vault credentials injected into environment variables",
 		promptGuidelines: [
@@ -405,70 +390,62 @@ export function registerVaultTools(
 			openWorldHint: true,
 		},
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
-			await ensureBackendReady(controller);
-			const backend = controller.getBackend();
-
-			const config = controller.getConfig();
-			const execApproval = config.execApproval ?? "ask";
-			const injectedEnv: Record<string, string> = {};
-			const injectedVars: string[] = [];
-			const secretsToRedact: Array<{ id: string; value: string }> = [];
-			const summaryLines: string[] = [];
-			const credIdsNeedingPrompt: string[] = [];
-			const cwd = params.cwd ?? ctx.cwd;
-
-			for (const binding of params.credentials) {
-				const entry = await backend.get(binding.id);
-				if (!entry) {
-					throw new Error(
-						`Credential "${binding.id}" not found in vault.`,
-					);
-				}
-
-				const targetVar =
-					binding.envVar?.trim() || defaultEnvVarForCredential(binding.id, entry);
-				if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(targetVar)) {
-					throw new Error(`Invalid environment variable name: "${targetVar}"`);
-				}
-
-				const primary = getPrimarySecretValue(entry);
-				injectedEnv[targetVar] = primary;
-				if (entry.type === "api_key" && entry.env) {
-					for (const [k, v] of Object.entries(entry.env)) {
-						injectedEnv[k] = v;
-					}
-				}
-				injectedVars.push(targetVar);
-
-				for (const secretVal of extractSecretValues(entry)) {
-					redactions.register(secretVal);
-					secretsToRedact.push({ id: binding.id, value: secretVal });
-				}
-
-				summaryLines.push(
-					`  ${binding.id} -> ${targetVar}${entry.description ? ` (${entry.description})` : ""}`,
-				);
-
-				if (needsApproval(execApproval, entry.execPolicy,
-					sessionApprovedExecIds.has(binding.id), controller.isExecCredentialTrusted(binding.id))) {
-					credIdsNeedingPrompt.push(binding.id);
-				}
-			}
-
-			if (credIdsNeedingPrompt.length) {
-				await approveExecution(ctx, {
-					controller, ids: [...new Set(credIdsNeedingPrompt)], sessionApprovedExecIds,
-					lines: [...summaryLines, `Directory: ${cwd}`, `Command: ${params.command}`],
-					onceOnly: execApproval === "always", signal, onMutation: options.onCredentialMutated,
-				});
-			}
 			signal?.throwIfAborted();
-			const { shell, args } = getShellInvocation(params.command);
-			const result = await execCommandWithEnv(shell, args, {
-				cwd,
-				env: injectedEnv,
-				signal,
-				timeoutMs: params.timeoutMs ?? 30_000,
+			const bindings: Array<{id:string;envVar?:string;stdin?:boolean}> = [...(params.credentials ?? [])];
+			if (params.stdinCredential) bindings.push({id:params.stdinCredential,stdin:true});
+			if (!bindings.length) throw new Error("Provide credentials or stdinCredential.");
+			const execApproval = controller.getConfig().execApproval ?? "ask";
+			const injectedEnv: Record<string,string> = Object.create(null);
+			const injectedVars: string[] = [];
+			const secretsToRedact: Array<{id:string;value:string}> = [];
+			const summaryLines: string[] = [];
+			const prompts = new Set<string>();
+			const cwd = params.cwd ?? ctx.cwd;
+			const plans = [];
+			const names = new Set<string>();
+			let onceOnly = execApproval === "always";
+			let stdin: string | undefined;
+			for (const binding of bindings) {
+				const {id} = binding;
+				const plan = await resolveCredential(controller,options.temporary,id);
+				const target = binding.stdin ? undefined : binding.envVar?.trim() || plan.envVar;
+				const vars = target ? [target,...plan.extraNames] : [];
+				for (const name of vars) {
+					if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || /^(?:__proto__|constructor|prototype)$/i.test(name)
+						|| names.has(name.toUpperCase())) throw new Error("Invalid or duplicate environment binding.");
+					names.add(name.toUpperCase());
+				}
+				plans.push({id,target,plan});
+				summaryLines.push(`${id} -> ${target ? vars.join(", ") : "stdin (EOF)"}${plan.description ? ` (${plan.description})` : ""}`);
+				if (plan.onceOnly || plan.policy === "ask" || binding.stdin) onceOnly = true;
+				if (plan.onceOnly || binding.stdin || needsApproval(execApproval,plan.policy,
+					sessionApprovedExecIds.has(id),controller.isExecCredentialTrusted(id))) prompts.add(id);
+			}
+			if (prompts.size) await approveExecution(ctx, {
+				controller, ids: [...prompts], sessionApprovedExecIds, onceOnly,
+				lines: [...summaryLines, `Directory: ${cwd}`, `Command: ${params.command}`],
+				signal, onMutation: options.onCredentialMutated,
+			});
+			for (const {id,target,plan} of plans) {
+				signal?.throwIfAborted();
+				const entry = await plan.read();
+				const primary = getPrimarySecretValue(entry);
+				if (!primary || primary.includes("\0")) throw new Error("Empty or unsupported credential.");
+				if (target) {
+					injectedEnv[target] = primary;
+					injectedVars.push(target);
+					if (entry.type === "api_key" && entry.env) Object.assign(injectedEnv,entry.env);
+				} else stdin = primary;
+				for (const value of extractSecretValues(entry)) {
+					redactions.register(value);
+					secretsToRedact.push({id,value});
+				}
+			}
+			for (const {plan} of plans) plan.check();
+			signal?.throwIfAborted();
+			const {shell,args} = getShellInvocation(params.command);
+			const result = await execCommandWithEnv(shell,args,{
+				cwd,env:injectedEnv,stdin,signal,timeoutMs:params.timeoutMs ?? 30_000,
 			});
 
 			const redactedStdout = redactSecrets(result.stdout, secretsToRedact);

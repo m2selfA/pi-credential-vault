@@ -47,7 +47,9 @@ function createFakePiHarness() {
 		return true;
 	});
 
+	const branch: Array<{ type: string; customType: string; data: unknown }> = [];
 	const pi = {
+		appendEntry(customType: string, data: unknown) { branch.push({type:"custom",customType,data}); },
 		on(event: string, handler: (event: any, ctx: any) => any) {
 			const list = handlers.get(event) ?? [];
 			list.push(handler);
@@ -126,6 +128,7 @@ function createFakePiHarness() {
 
 	const ctx = {
 		cwd: tmp,
+		sessionManager: {getBranch: () => branch},
 		mode: "print",
 		hasUI: false,
 		model: currentModel,
@@ -149,6 +152,7 @@ function createFakePiHarness() {
 
 	return {
 		pi,
+		branch,
 		ctx,
 		handlers,
 		tools,
@@ -438,6 +442,56 @@ describe("vaultExtension tools, prompt injection, and commands", () => {
 		await vaultExtension(h.pi);
 		await h.commands.get("vault")!.handler("add probe --type secret --value dummy-for-denial", h.ctx);
 		await expect(h.tools.get("vault_describe")!.execute("raise", { id: "probe", execPolicy: "auto" }, undefined, undefined, h.ctx)).rejects.toThrow(/trust|policy/i);
+	});
+
+	it("asks via a masked dialog, accepts stdin only, redacts echoed output, and revokes", async () => {
+		const h = createFakePiHarness();
+		Object.assign(h.ctx,{mode:"tui",hasUI:true});
+		await vaultExtension(h.pi);
+		const secret = "synthetic-input-73";
+		Object.assign(h.ctx.ui, {custom: vi.fn(async () => [secret,""])});
+		const run = (name:string,args:unknown) => h.tools.get(name)!.execute("demo",args,undefined,undefined,h.ctx);
+		const result = await run("vault_ask",{items:[{id:"trial",envVar:"PROBE_VAR"},{id:"skipped"}]});
+		expect(result.structuredContent).toMatchObject({provided:[{id:"tmp:trial",envVar:"PROBE_VAR"}],skipped:["skipped"],cancelled:false});
+		expect(JSON.stringify([h.branch,result])).not.toContain(secret);
+		const list = await run("vault_list",{source:"ephemeral"});
+		expect(list.structuredContent).toMatchObject({credentials:[{id:"tmp:trial",source:"ephemeral"}]});
+		expect(JSON.stringify(list)).not.toContain(secret);
+		writeFileSync(join(tmp,"input.cjs"), `const b = require('node:fs').readFileSync(0); if(b.length!==18 || process.env.PROBE_VAR) process.exit(3); process.stdout.write(b);`);
+		const params = {command:"node input.cjs",stdinCredential:"tmp:trial"};
+		const response = await run("vault_exec",params);
+		expect(response.structuredContent).toMatchObject({exitCode:0,injectedVars:[],stdout:"[REDACTED:tmp:trial]"});
+		expect(h.selectMock.mock.calls[0]?.[0]).toContain("stdin");
+		expect(h.selectMock.mock.calls[0]?.[1]).not.toContain("Allow for this session");
+		expect(JSON.stringify(response)).not.toContain(secret);
+		expect(process.env.PROBE_VAR).not.toBe(secret);
+		await run("vault_forget", {ids:["tmp:trial"]});
+		await expect(run("vault_exec",params)).rejects.toThrow(/expired|unavailable/);
+	});
+
+	it("rejects masked capture from RPC and persists nothing on cancel", async () => {
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		const call = () => h.tools.get("vault_ask")!.execute("input",{items:[{id:"trial"}]},undefined,undefined,h.ctx);
+		Object.assign(h.ctx,{mode:"rpc",hasUI:true});
+		await expect(call()).rejects.toThrow(/terminal/);
+		Object.assign(h.ctx,{mode:"tui"});
+		Object.assign(h.ctx.ui,{custom:async () => undefined});
+		expect((await call()).structuredContent).toMatchObject({cancelled:true,provided:[]});
+		expect(h.branch).toHaveLength(0);
+	});
+
+	it("/vault add uses masked capture rather than the normal editor for a secret", async () => {
+		const h = createFakePiHarness();
+		Object.assign(h.ctx,{mode:"tui",hasUI:true});
+		await vaultExtension(h.pi);
+		const custom = vi.fn(async () => ["synthetic-masked"]);
+		const input = vi.fn(async () => "");
+		Object.assign(h.ctx.ui,{input,custom});
+		await h.commands.get("vault")!.handler('add demo --type secret --env TEST_VAR --desc sample --when test',h.ctx);
+		expect(custom).toHaveBeenCalledTimes(1);
+		expect(input).not.toHaveBeenCalled();
+		expect(JSON.stringify(h.notifications)).not.toContain("synthetic-masked");
 	});
 
 	it("supports session-scoped and persistent vault_exec approval plus /vault trust & untrust", async () => {

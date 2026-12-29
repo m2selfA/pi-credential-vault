@@ -7,6 +7,7 @@ export const SETTINGS_KEY = "pi-credential-vault";
 
 export const DEFAULT_CONFIG: VaultConfig = {
 	backend: "age",
+	ephemeralLifetimeMinutes: 15,
 	managedProviders: "all",
 	excludeProviders: [],
 	injectPromptContext: true,

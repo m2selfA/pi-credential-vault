@@ -51,12 +51,18 @@ export async function execCommandWithEnv(
 		signal?: AbortSignal;
 		timeoutMs?: number;
 		maxBufferBytes?: number;
+		stdin?: string;
 	},
 ): Promise<ExecWithEnvResult> {
 	const maxBuffer = options.maxBufferBytes ?? 4 * 1024 * 1024;
-	const mergedEnv = options.env
-		? { ...process.env, ...options.env }
-		: process.env;
+	options.signal?.throwIfAborted();
+	const mergedEnv: NodeJS.ProcessEnv = { ...process.env };
+	// Do not leak vault identities or CLI session tokens along with a binding.
+	for (const name of Object.keys(mergedEnv)) {
+		if (/^(PI_VAULT_AGE_KEY|OP_SERVICE_ACCOUNT_TOKEN|OP_CONNECT_TOKEN|OP_SESSION_.*)$/i.test(name)) delete mergedEnv[name];
+		if (process.platform === "win32" && Object.keys(options.env ?? {}).some(k => name.toUpperCase() === k.toUpperCase())) delete mergedEnv[name];
+	}
+	Object.assign(mergedEnv,options.env);
 
 	return new Promise<ExecWithEnvResult>((resolve) => {
 		const proc = spawn(command, [...args], {
@@ -64,7 +70,7 @@ export async function execCommandWithEnv(
 			env: mergedEnv,
 			shell: false,
 			windowsHide: true,
-			stdio: ["ignore", "pipe", "pipe"],
+			stdio: [options.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
 		});
 
 		const stdoutDecoder = new StringDecoder("utf8");
@@ -139,6 +145,11 @@ export async function execCommandWithEnv(
 			timeoutId = setTimeout(killProcess, options.timeoutMs);
 		}
 
+		if (options.stdin !== undefined && proc.stdin) {
+			proc.stdin.on("error", killProcess);
+			proc.stdin.end(options.stdin, "utf8");
+		}
+
 		proc.on("error", (err: Error) => {
 			if (settled) return;
 			settled = true;
@@ -163,8 +174,8 @@ export async function execCommandWithEnv(
 				code ??
 				(signalCode ? 128 + (osConstants.signals[signalCode] ?? 0) : 1);
 			resolve({
-				stdout,
-				stderr,
+				stdout: killed ? "" : stdout,
+				stderr: killed ? "Vault withheld incomplete process output." : stderr,
 				code: truncated && exitCode === 0 ? 1 : exitCode,
 				killed,
 			});

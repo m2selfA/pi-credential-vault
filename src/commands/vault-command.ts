@@ -51,6 +51,10 @@ import {
 	parseVaultArgs,
 } from "./parse-args.js";
 
+import { askMasked } from "../ui/secret-dialog.js";
+import type { EphemeralStore } from "../security/ephemeral-store.js";
+import { redactions } from "../security/redaction-registry.js";
+
 export type ProviderStateGetter = () => readonly string[];
 
 export function registerVaultCommand(
@@ -59,6 +63,7 @@ export function registerVaultCommand(
 	getOverriddenProviders: ProviderStateGetter,
 	onChanged?: (ctx: ExtensionCommandContext) => Promise<void>,
 	sessionApprovedExecIds?: Set<string>,
+	temporary?: EphemeralStore,
 ): void {
 	const subcommands = getSubcommands();
 
@@ -197,6 +202,13 @@ export function registerVaultCommand(
 					return;
 				case "inspect":
 					return handleInspect(controller, parsed.args, ctx);
+				case "forget": {
+					const target = parsed.args[0];
+					if (!temporary || !target) return ctx.ui.notify("Usage: /vault forget <id|all>","warning");
+					const ids = target === "all" ? temporary.list().map(e => e.id) : [target.replace(/^tmp:/, "")];
+					const count = ids.filter(id => temporary.forget(id)).length;
+					return ctx.ui.notify(`Revoked ${count} temporary credential(s).`,"info");
+				}
 				case "add":
 					await handleAdd(controller, parsed.args, ctx);
 					await onChanged?.(ctx);
@@ -896,13 +908,11 @@ async function handleAdd(
 			ctx.ui.notify("Missing secret value (--value or --key).", "warning");
 			return;
 		}
-		secretValue = await ctx.ui.input(
-			`Secret value for "${id}"`,
-			"Paste API key or token",
-		);
+		secretValue = (await askMasked(ctx,[id],"Save to persistent vault"))?.[0];
 		if (!secretValue) return;
 	}
 
+	redactions.register(secretValue);
 	let description =
 		typeof flags.desc === "string"
 			? flags.desc
@@ -1226,6 +1236,7 @@ function handleHelp(ctx: ExtensionCommandContext): void {
 		"/vault export [target]     Export credentials to target backend or rewrite current",
 		"/vault describe [id] [...] Set description, usageHint, tags, and envVar",
 		"/vault inspect <id>        Show non-secret metadata for a credential",
+		"/vault forget <id|all>     Revoke temporary credentials",
 		"/vault add <id> [flags]    Store an api_key or secret with description",
 		"/vault remove <id>         Remove a credential from vault",
 		"/vault trust [id|--all]    Skip vault_exec prompts for credential(s) or all",

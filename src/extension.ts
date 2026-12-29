@@ -11,6 +11,10 @@
  * 5. Register /vault command family and vault_* agent tools
  * 6. Expose VaultExtensionApi via EventBus
  */
+import { join } from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { EphemeralStore, ENTRY_TYPE } from "./security/ephemeral-store.js";
+import { registerTemporaryTools } from "./tools/temporary-tools.js";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerVaultCommand } from "./commands/vault-command.js";
 import { createVaultController } from "./config/controller.js";
@@ -30,6 +34,14 @@ import type { VaultExtensionApi } from "./types.js";
 export default async function vaultExtension(pi: ExtensionAPI): Promise<void> {
 	const controller = createVaultController();
 	installRedactionHooks(pi);
+	const temporary = new EphemeralStore(join(getAgentDir(),"pi-vault","ephemeral-keys"),
+		record => pi.appendEntry(ENTRY_TYPE,record));
+	function restoreBranch(ctx: ExtensionContext): void {
+		const records = ctx.sessionManager.getBranch().flatMap(e =>
+			e.type === "custom" && e.customType === ENTRY_TYPE ? [e.data] : []);
+		try { temporary.restore(records); }
+		catch { temporary.close(); ctx.ui.notify("Vault temporary key storage unavailable.","warning"); }
+	}
 	const overriddenSet = new Set<string>();
 	const sessionApprovedExecIds = new Set<string>();
 	let lastContext: ExtensionContext | undefined;
@@ -138,9 +150,12 @@ export default async function vaultExtension(pi: ExtensionAPI): Promise<void> {
 			await refreshStatusAndProviders(ctx, true);
 		},
 		sessionApprovedExecIds,
+		temporary,
 	);
 
+	registerTemporaryTools(pi, controller, temporary);
 	registerVaultTools(pi, controller, {
+		temporary,
 		sessionApprovedExecIds,
 		onCredentialMutated: async () => {
 			if (lastContext) {
@@ -185,6 +200,7 @@ export default async function vaultExtension(pi: ExtensionAPI): Promise<void> {
 
 	pi.on("session_start", async (event, ctx) => {
 		sessionApprovedExecIds.clear();
+		restoreBranch(ctx);
 		lastContext = ctx;
 		const status = await controller.getBackendStatus();
 		await refreshStatusAndProviders(ctx);
@@ -199,7 +215,7 @@ export default async function vaultExtension(pi: ExtensionAPI): Promise<void> {
 
 	// Note: Pi 1.6 fires session_start for startup, reload, new, resume, and fork.
 
-	pi.on("session_tree", () => { sessionApprovedExecIds.clear(); });
+	pi.on("session_tree", (_event,ctx) => { sessionApprovedExecIds.clear(); restoreBranch(ctx); });
 
 	pi.on("session_shutdown", (event) => {
 		sessionApprovedExecIds.clear();
@@ -217,6 +233,7 @@ export default async function vaultExtension(pi: ExtensionAPI): Promise<void> {
 				overriddenSet.clear();
 			}
 		}
+		temporary.close();
 		lastContext = undefined;
 	});
 
