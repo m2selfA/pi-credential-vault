@@ -6,3 +6,22 @@ coverage/
 *.tgz
 .vitest/
 
+# Local Pi state, credentials, and encrypted or exported vault data
+.pi/
+.pi-vault/
+pi-vault/
+.env
+.env.*
+.npmrc
+auth.json
+vault-metadata.json
+vault.age.json
+vault.age.json.*
+age.txt
+*.age
+*.key
+*.pem
+*.p12
+*.pfx
+*.jsonl
+

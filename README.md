@@ -1,6 +1,22 @@
 # pi-credential-vault
 
-Managed credential vault extension for [Pi](https://pi.dev) with built-in `age`, `keychain`, and `passthrough` backends, **per-credential descriptions and usage hints** so Pi knows when to pick each credential, and safe secret-redacting agent tools.
+A [Pi](https://pi.dev) extension for using credentials without pasting them into chat. Enter a value in a masked terminal dialog. The agent receives a reference such as `tmp:registry`, an environment name and an expiry, not the value. Review each proposed use of a temporary credential before the extension passes it to a child process.
+
+## Install
+
+Use Node.js 22.19 or later and the interactive Pi terminal. This is an independent MIT-licensed derivative, distributed here as a Git package. See [Provenance](#provenance) and [Security](SECURITY.md).
+
+```sh
+pi install git:github.com/m2selfA/pi-credential-vault
+```
+
+Run `/reload` in an existing Pi session. If you already load a local checkout, use that **instead** of installing a second copy. To pin a reviewed revision, append `@` and its full commit ID to the Git source.
+
+## Try it without a real password
+
+1. Ask Pi: “Use `vault_ask` for a temporary credential named `demo`. Do not run a command or save it.”
+2. Enter a **dummy value** in the masked dialog, not in chat. Press Enter to submit or Esc to cancel.
+3. If you submitted a value, run `/vault forget tmp:demo`. Temporary credentials expire after 15 minutes by default. This exercise does not require importing your existing logins.
 
 ## Features
 
@@ -12,7 +28,7 @@ Managed credential vault extension for [Pi](https://pi.dev) with built-in `age`,
   - Every stored entry (`api_key`, `oauth`, or generic `secret`) supports `description`, `usageHint` (when to use it), `tags`, and `envVar` (for `secret` entries).
   - Automatically injects a **non-secret** `vault_credentials` section during `before_agent_start` so Pi knows which credentials exist and when to choose each one without ever putting raw secrets into the prompt.
   - Preserves descriptions, tags, and hints automatically across OAuth token refreshes, re-logins, `/vault import`, and `/vault export`.
-- **Native Pi 1.6 provider integration**:
+- **Native Pi provider integration**:
   - Wraps managed built-in providers and custom `models.json` providers via `pi.registerProvider(provider)`, preserving chat/image/classifier models, `models.json` overrides, headers, and OAuth refresh.
   - Resolves credentials from the vault even when `auth.json` has been pruned.
 - **Agent tools**:
@@ -25,26 +41,19 @@ Managed credential vault extension for [Pi](https://pi.dev) with built-in `age`,
   - `vault_use_provider` — switch Pi's active provider/model based on the credential best suited to the task.
 - **`/vault` slash commands** for interactive and scripted management.
 
-## Quick start
+## Persistent credentials
 
-```bash
-# 1. Generate a local age identity (for default age backend)
-/vault setup
+For a **new** `age` vault, run `/vault setup` inside Pi, then `/vault verify`. Keep a protected backup of the identity separate from the encrypted vault. If a vault exists but cannot be opened, restore its original identity and verify the configured paths. Creating a new key will not recover it.
 
-# 2. Import existing credentials from auth.json (add --prune to remove imported plaintext entries)
-/vault import
-/vault import --prune
+To add a new credential, enter the following command in Pi, then supply the value only in the masked prompt:
 
-# 3. Add a provider key or generic CLI/service secret with description & usage hint
-/vault add github-work --type secret --env GITHUB_TOKEN --desc "Work GitHub PAT for acme-corp" --when "Use inside acme-corp repos" --tags work,github
-
-# 4. Annotate an existing credential so Pi knows when to use it
-/vault describe anthropic --desc "Production Anthropic key" --when "Use for architecture and security reviews" --tags prod,claude
-
-# 5. Inspect status and description coverage
-/vault show
-/vault verify
+```text
+/vault add github-work --type secret --env GITHUB_TOKEN --desc "Work GitHub access" --when "Only for work repositories" --tags work,github
 ```
+
+Alternatively, ask Pi to save an active `tmp:` ID using `vault_save`. Review the destination and choose **Save credential**. Saving is not permission to run future commands.
+
+Importing `auth.json` is optional. Back up the original first. `/vault import` leaves the source in place; `--prune` removes imported entries. Verify the target and your providers before considering removal. Do not prune native credentials required by excluded or exclusively managed providers.
 
 ## Asking without pasting into chat
 
@@ -78,8 +87,7 @@ Settings live under the `pi-credential-vault` key in `~/.pi/agent/settings.json`
     "injectPromptContext": true,
     "age": {
       "vaultPath": "~/.pi/agent/vault.age.json",
-      "identityPath": "~/.config/pi-vault/age.txt",
-      "recipients": ["age1..."]
+      "identityPath": "~/.config/pi-vault/age.txt"
     },
     "keychain": {
       "service": "pi-credential-vault"
@@ -159,7 +167,7 @@ The vault currently supplies credentials through its own provider wrapper. A tra
 | `/vault show` | Show backend status, stored credentials with descriptions, and managed providers |
 | `/vault verify` | Check backend health and report any credentials missing descriptions |
 | `/vault providers` | Show managed vs excluded provider IDs |
-| `/vault setup` | Generate an age identity for the `age` backend |
+| `/vault setup` | Create the initial age identity. Never replaces an existing identity. |
 | `/vault import [--prune]` | Import credentials from `auth.json` (optionally pruning source entries) |
 | `/vault export [target]` | Export credentials (including descriptions) to another backend or rewrite current |
 | `/vault describe [id] [flags]` | View or set `description`, `usageHint` (`--when`), `--tags`, `--env` |
@@ -187,7 +195,7 @@ Each entry stored in the vault supports:
 
 ## Provenance
 
-- Upstream package: `@victor-software-house/pi-credential-vault` v1.0.0 (MIT, "Copyright (c) 2026 Victor"), inspected via `npm pack` on 2026-11-21.
+- Based on the published npm package [`@victor-software-house/pi-credential-vault` v1.0.0](https://www.npmjs.com/package/@victor-software-house/pi-credential-vault/v/1.0.0), inspected via `npm pack` on 2026-11-21. This repository is maintained independently and does not represent the upstream author. The original copyright notice and MIT terms are preserved in [LICENSE](LICENSE).
 - This repository keeps the upstream backends (`age` / `keychain` / `passthrough`), `/vault` command surface, and provider-override intent, and extends them with:
   - `secret` entries and per-credential metadata (`description`, `usageHint`, `tags`, `envVar`, `execPolicy`);
   - Pi 1.6 native `Provider` wrappers (`pi.registerProvider`) replacing the removed `getModels()` / `getOAuthProvider()` hooks;

@@ -7,11 +7,12 @@
  * Vault file format: age-encrypted JSON with the structure:
  * { "anthropic": { "type": "oauth", "access": "...", "description": "..." }, ... }
  *
- * The vault file is safe to commit to git -- it contains only ciphertext.
+ * Keep both the encrypted vault and its separate identity out of source control.
  */
 import {
 	chmodSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	readFileSync,
 	renameSync,
@@ -20,7 +21,7 @@ import {
 import { withStorageLock } from "./write-lock.js";
 import { homedir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { normalizeCredentialEntry, stampCredentialEntry } from "../entries.js";
 import type {
@@ -46,6 +47,25 @@ export function getDefaultIdentityPath(): string {
 	return join(homedir(), ".config", "pi-vault", "age.txt");
 }
 
+function storagePaths(config?: AgeBackendConfig) {
+	return {
+		vaultPath: config?.vaultPath ? expandHome(config.vaultPath) : getDefaultVaultPath(),
+		identityPath: config?.identityPath ? expandHome(config.identityPath) : getDefaultIdentityPath(),
+	};
+}
+
+/** Setup is for a new vault only. Recovery must not mint a replacement identity. */
+export function assertNewAgeSetup(config?: AgeBackendConfig): void {
+	const { vaultPath, identityPath } = storagePaths(config);
+	if (!relative(vaultPath, identityPath)) {
+		throw new Error("Vault and identity paths must be different.");
+	}
+	if (process.env.PI_VAULT_AGE_KEY?.trim() || lstatSync(identityPath, { throwIfNoEntry: false }) ||
+		lstatSync(vaultPath, { throwIfNoEntry: false })) {
+		throw new Error("Existing identity or vault detected. Check paths and restore access instead of running setup.");
+	}
+}
+
 interface VaultData {
 	[id: string]: CredentialEntry;
 }
@@ -60,12 +80,9 @@ export class AgeBackend implements CredentialBackend {
 	private cache?: { bytes:Buffer; data:VaultData };
 
 	constructor(config?: AgeBackendConfig) {
-		this.vaultPath = config?.vaultPath
-			? expandHome(config.vaultPath)
-			: getDefaultVaultPath();
-		this.identityPath = config?.identityPath
-			? expandHome(config.identityPath)
-			: getDefaultIdentityPath();
+		const paths = storagePaths(config);
+		this.vaultPath = paths.vaultPath;
+		this.identityPath = paths.identityPath;
 		this.extraRecipients = config?.recipients ?? [];
 	}
 
@@ -357,11 +374,15 @@ export async function generateAgeIdentity(
 		"",
 	].join("\n");
 
-	writeFileSync(resolvedPath, content, { encoding: "utf-8", mode: 0o600 });
+	// A failed health check does not imply that the identity is missing. Never
+	// truncate an existing key, including one created during the confirmation.
 	try {
-		chmodSync(resolvedPath, 0o600);
-	} catch {
-		// Best-effort on Windows
+		writeFileSync(resolvedPath, content, { encoding: "utf-8", mode: 0o600, flag: "wx", flush: true });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+			throw new Error("Identity already exists. Check the configured paths and restore access; setup will not replace a key.");
+		}
+		throw error;
 	}
 
 	return recipient;

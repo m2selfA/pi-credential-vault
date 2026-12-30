@@ -202,6 +202,91 @@ afterEach(() => {
 });
 
 describe("vaultExtension tools, prompt injection, and commands", () => {
+	it("setup never replaces an existing identity when the vault cannot be decrypted", async () => {
+		const h = createFakePiHarness();
+		writeFileSync(vaultPath, "unreadable synthetic vault");
+		const original = readFileSync(identityPath);
+		await vaultExtension(h.pi);
+		await h.commands.get("vault")!.handler("setup", h.ctx);
+		expect(readFileSync(identityPath).equals(original)).toBe(true);
+		expect(readFileSync(vaultPath, "utf8")).toBe("unreadable synthetic vault");
+		expect(h.notifications.at(-1)?.type).toBe("warning");
+	});
+
+	it("setup does not generate an unrelated identity for an existing vault", async () => {
+		await new AgeBackend({ vaultPath, identityPath }).set("fixture", { type: "secret", value: "synthetic-setup-test" });
+		const original = readFileSync(vaultPath);
+		const missing = join(tmp, "new-id.txt");
+		const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+		settings["pi-credential-vault"].age.identityPath = missing;
+		writeFileSync(settingsPath, JSON.stringify(settings));
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		const confirm = vi.spyOn(h.ctx.ui, "confirm");
+		await h.commands.get("vault")!.handler("setup", h.ctx);
+		expect(existsSync(missing)).toBe(false);
+		expect(confirm).not.toHaveBeenCalled();
+		expect(readFileSync(vaultPath).equals(original)).toBe(true);
+		expect(h.notifications.at(-1)?.type).toBe("warning");
+	});
+
+	it("setup creates a fresh identity only after confirmation and preserves it on repeat", async () => {
+		const fresh = join(tmp, "fresh.txt");
+		const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+		settings["pi-credential-vault"].age.identityPath = fresh;
+		writeFileSync(settingsPath, JSON.stringify(settings));
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		const setup = () => h.commands.get("vault")!.handler("setup", h.ctx);
+		h.setNextConfirm(false);
+		await setup();
+		expect(existsSync(fresh)).toBe(false);
+		h.setNextConfirm(true);
+		await setup();
+		expect((await new AgeBackend({ identityPath: fresh, vaultPath }).check()).available).toBe(true);
+		const original = readFileSync(fresh);
+		await setup();
+		expect(readFileSync(fresh).equals(original)).toBe(true);
+	});
+
+	it("setup stops if an existing vault appears during confirmation", async () => {
+		const dest = join(tmp, "new-identity.txt");
+		const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+		settings["pi-credential-vault"].age.identityPath = dest;
+		writeFileSync(settingsPath, JSON.stringify(settings));
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		const confirm = vi.spyOn(h.ctx.ui, "confirm").mockImplementation(async () => {
+			writeFileSync(vaultPath, "synthetic concurrent vault");
+			return true;
+		});
+		await h.commands.get("vault")!.handler("setup", h.ctx);
+		expect(confirm).toHaveBeenCalledTimes(1);
+		expect(existsSync(dest)).toBe(false);
+		expect(readFileSync(vaultPath, "utf8")).toBe("synthetic concurrent vault");
+	});
+
+	it.each(["same-path", "settings-change"])("setup rejects %s without writing an identity", async (scenario) => {
+		const dest = join(tmp, "absent.txt");
+		const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+		const age = settings["pi-credential-vault"].age;
+		age.identityPath = dest;
+		if (scenario === "same-path") age.vaultPath = dest;
+		writeFileSync(settingsPath, JSON.stringify(settings));
+		const h = createFakePiHarness();
+		await vaultExtension(h.pi);
+		const confirm = vi.spyOn(h.ctx.ui, "confirm").mockImplementation(async () => {
+			age.identityPath = join(tmp, "changed.txt");
+			writeFileSync(settingsPath, JSON.stringify(settings));
+			return true;
+		});
+		await h.commands.get("vault")!.handler("setup", h.ctx);
+		expect(confirm).toHaveBeenCalledTimes(scenario === "same-path" ? 0 : 1);
+		expect(existsSync(dest)).toBe(false);
+		expect(existsSync(age.identityPath)).toBe(false);
+		expect(h.notifications.at(-1)?.type).toBe("warning");
+	});
+
 	it("injects credential descriptions into before_agent_start without leaking secrets", async () => {
 		const harness = createFakePiHarness();
 		await vaultExtension(harness.pi);
@@ -797,99 +882,62 @@ describe("vaultExtension tools, prompt injection, and commands", () => {
 		expect(h.selectMock).not.toHaveBeenCalled();
 	});
 
-	it("supports session-scoped and persistent vault_exec approval plus /vault trust & untrust", async () => {
-		const harness = createFakePiHarness();
-		Object.assign(harness.ctx, { hasUI: true, mode: "tui" });
-		await vaultExtension(harness.pi);
-
-		const vaultCmd = harness.commands.get("vault")!;
-		await vaultCmd.handler(
-			'add api-token --type secret --env API_TOKEN --value tok-session-test --desc "Session test token"',
-			harness.ctx,
+	// Keep real child processes. The two kinds of trust have independent
+	// fixtures so neither test relies on the other's state.
+	async function approvalSession(addCredential = true) {
+		const h = createFakePiHarness();
+		Object.assign(h.ctx, { hasUI: true, mode: "tui" });
+		await vaultExtension(h.pi);
+		const vault = h.commands.get("vault")!;
+		if (addCredential) {
+			await vault.handler(
+				'add api-token --type secret --env API_TOKEN --value tok-session-test --desc "Session test token"',
+				h.ctx,
+			);
+		}
+		const command = process.platform === "win32"
+			? 'if ($env:API_TOKEN) { Write-Output "OK" } else { exit 9 }'
+			: 'test -n "$API_TOKEN" && printf "OK\\n"';
+		const run = (callId: string) => h.tools.get("vault_exec")!.execute(
+			callId, { command, credentials: [{ id: "api-token" }] }, undefined, undefined, h.ctx,
 		);
+		const expectSuccess = async (callId: string) => {
+			const response = await run(callId);
+			expect(response.structuredContent).toMatchObject({
+				exitCode: 0, killed: false, injectedVars: ["API_TOKEN"], stdout: expect.stringMatching(/^OK\s*$/),
+			});
+		};
+		return { ...h, vault, run, expectSuccess };
+	}
 
-		const execTool = harness.tools.get("vault_exec")!;
-		const printCmd =
-			process.platform === "win32"
-				? 'Write-Output "OK"'
-				: 'printf "OK\n"';
+	it("prompts once for session approval and prompts again after /vault untrust", async () => {
+		const h = await approvalSession();
+		h.selectMock.mockResolvedValueOnce("Allow for this session");
+		await h.expectSuccess("exec-1");
+		await h.expectSuccess("exec-2");
+		expect(h.selectMock).toHaveBeenCalledTimes(1);
 
-		// 1. User selects "Allow for this session" -> prompts once, then skips subsequent calls in this session
-		harness.selectMock.mockResolvedValueOnce("Allow for this session");
-		await execTool.execute(
-			"exec-1",
-			{ command: printCmd, credentials: [{ id: "api-token" }] },
-			undefined,
-			undefined,
-			harness.ctx as any,
-		);
-		await execTool.execute(
-			"exec-2",
-			{ command: printCmd, credentials: [{ id: "api-token" }] },
-			undefined,
-			undefined,
-			harness.ctx as any,
-		);
-		expect(harness.selectMock).toHaveBeenCalledTimes(1);
+		await h.vault.handler("untrust api-token", h.ctx);
+		h.selectMock.mockResolvedValueOnce("Allow once");
+		await h.expectSuccess("exec-3");
+		expect(h.selectMock).toHaveBeenCalledTimes(2);
+	});
 
-		// 2. /vault untrust clears session approval and restores prompt
-		await vaultCmd.handler("untrust api-token", harness.ctx);
-		harness.selectMock.mockResolvedValueOnce("Allow once");
-		await execTool.execute(
-			"exec-3",
-			{ command: printCmd, credentials: [{ id: "api-token" }] },
-			undefined,
-			undefined,
-			harness.ctx as any,
-		);
-		expect(harness.selectMock).toHaveBeenCalledTimes(2);
+	it("reloads permanent approval but honors entry ask over global auto", async () => {
+		const h = await approvalSession();
+		h.selectMock.mockResolvedValueOnce("Always allow (remember permanently)");
+		await h.expectSuccess("exec-4");
+		expect(h.selectMock).toHaveBeenCalledTimes(1);
 
-		// 3. Selecting "Always allow (remember permanently)" persists to settings.json and skips prompts across reloads
-		harness.selectMock.mockResolvedValueOnce("Always allow (remember permanently)");
-		await execTool.execute(
-			"exec-4",
-			{ command: printCmd, credentials: [{ id: "api-token" }] },
-			undefined,
-			undefined,
-			harness.ctx as any,
+		const next = await approvalSession(false);
+		await next.expectSuccess("exec-5");
+		expect(next.selectMock).not.toHaveBeenCalled();
+		await next.vault.handler("trust --mode auto", next.ctx);
+		await next.tools.get("vault_describe")!.execute(
+			"desc-ask", { id: "api-token", execPolicy: "ask" }, undefined, undefined, next.ctx,
 		);
-		expect(harness.selectMock).toHaveBeenCalledTimes(3);
-
-		// Reload extension fresh (new sessionApprovedExecIds set) -> still skips prompt!
-		const harnessReloaded = createFakePiHarness();
-		Object.assign(harnessReloaded.ctx, { hasUI: true, mode: "tui" });
-		await vaultExtension(harnessReloaded.pi);
-		const reloadedExec = harnessReloaded.tools.get("vault_exec")!;
-		await reloadedExec.execute(
-			"exec-5",
-			{ command: printCmd, credentials: [{ id: "api-token" }] },
-			undefined,
-			undefined,
-			harnessReloaded.ctx as any,
-		);
-		expect(harnessReloaded.selectMock).toHaveBeenCalledTimes(0);
-
-		// 4. Per-credential execPolicy: "ask" overrides global execApproval: "auto"
-		const reloadedCmd = harnessReloaded.commands.get("vault")!;
-		await reloadedCmd.handler("trust --mode auto", harnessReloaded.ctx);
-		const describeTool = harnessReloaded.tools.get("vault_describe")!;
-		await describeTool.execute(
-			"desc-ask",
-			{ id: "api-token", execPolicy: "ask" },
-			undefined,
-			undefined,
-			harnessReloaded.ctx as any,
-		);
-		harnessReloaded.selectMock.mockResolvedValueOnce("Deny");
-		await expect(
-			reloadedExec.execute(
-				"exec-6",
-				{ command: printCmd, credentials: [{ id: "api-token" }] },
-				undefined,
-				undefined,
-				harnessReloaded.ctx as any,
-			),
-		).rejects.toThrow("Command cancelled by user.");
-		expect(harnessReloaded.selectMock).toHaveBeenCalledTimes(1);
+		next.selectMock.mockResolvedValueOnce("Deny");
+		await expect(next.run("exec-6")).rejects.toThrow("Command cancelled by user.");
+		expect(next.selectMock).toHaveBeenCalledTimes(1);
 	});
 });

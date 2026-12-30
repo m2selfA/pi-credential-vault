@@ -1,7 +1,15 @@
 {
   "name": "pi-credential-vault",
-  "version": "1.1.0",
-  "description": "Managed credential vault for Pi with built-in age, keychain, and passthrough backends, credential descriptions, and agent selection guidance",
+  "version": "1.2.0",
+  "description": "Masked credential prompts, temporary references and approved secret injection for the Pi coding agent.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/m2selfA/pi-credential-vault.git"
+  },
+  "homepage": "https://github.com/m2selfA/pi-credential-vault#readme",
+  "bugs": {
+    "url": "https://github.com/m2selfA/pi-credential-vault/issues"
+  },
   "license": "MIT",
   "type": "module",
   "keywords": [
@@ -34,6 +42,7 @@
     "!src/__tests__/",
     "README.md",
     "LICENSE",
+    "SECURITY.md",
     "CHANGELOG.md"
   ],
   "peerDependencies": {

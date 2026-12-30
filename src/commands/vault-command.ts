@@ -23,6 +23,7 @@ import type {
 	ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
 import {
+	assertNewAgeSetup,
 	generateAgeIdentity,
 	getDefaultIdentityPath,
 	getDefaultVaultPath,
@@ -428,18 +429,19 @@ async function handleSetup(
 		return;
 	}
 
-	const proceed = await ctx.ui.confirm(
-		"Generate age identity",
-		"Generate a new age encryption identity for credential storage?",
-	);
-
-	if (!proceed) {
-		return;
-	}
-
 	try {
-		const identityPath = config.age?.identityPath;
-		const recipient = await generateAgeIdentity(identityPath);
+		controller.assertSettingsCurrent();
+		assertNewAgeSetup(config.age);
+		const proceed = await ctx.ui.confirm(
+			"Generate age identity",
+			"Generate a new age encryption identity for credential storage?",
+		);
+		if (!proceed) return;
+
+		controller.assertSettingsCurrent();
+		if (controller.getConfig() !== config) throw new Error("Vault settings changed during setup.");
+		assertNewAgeSetup(config.age);
+		const recipient = await generateAgeIdentity(config.age?.identityPath || undefined);
 		controller.reload();
 		ctx.ui.notify(
 			`Age identity generated.\nPublic key: ${recipient}\nShare this key to add recipients on other machines.`,

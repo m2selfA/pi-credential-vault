@@ -21,6 +21,16 @@ describe("AgeBackend", () => {
 	});
 
 	describe("generateAgeIdentity", () => {
+		it("permits exactly one concurrent identity creation and keeps the winning key", async () => {
+			const attempts = await Promise.allSettled([generateAgeIdentity(identityPath), generateAgeIdentity(identityPath)]);
+			const winners = attempts.filter(r => r.status === "fulfilled");
+			expect(winners).toHaveLength(1);
+			expect(readFileSync(identityPath, "utf8").includes(`public key: ${winners[0]!.value}`)).toBe(true);
+			const before = readFileSync(identityPath);
+			await expect(generateAgeIdentity(identityPath)).rejects.toThrow(/already exists/);
+			expect(readFileSync(identityPath).equals(before)).toBe(true);
+		});
+
 		it("creates an identity file and returns a recipient", async () => {
 			const recipient = await generateAgeIdentity(identityPath);
 
