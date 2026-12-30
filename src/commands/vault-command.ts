@@ -55,6 +55,7 @@ import {
 import type { ExternalGrants } from "../tools/external-tools.js";
 import { vaultSignal } from "../ui/approval-dialog.js";
 import { askMasked } from "../ui/secret-dialog.js";
+import { dialogPreferences } from "../config/dialog.js";
 import type { EphemeralStore } from "../security/ephemeral-store.js";
 import { redactions } from "../security/redaction-registry.js";
 
@@ -271,10 +272,12 @@ async function handleShow(
 
 	const statusLabel = status.available ? "available" : "UNAVAILABLE";
 	const trustedList = config.trustedExecCredentials ?? [];
+	const dialog = dialogPreferences(config.secretDialog);
 	const lines = [
 		`Backend: ${config.backend} [${statusLabel}]`,
 		`Prompt context injection: ${config.injectPromptContext !== false ? "enabled" : "disabled"}`,
 		`New temporary credentials / grants: ${config.ephemeralLifetimeMinutes ?? 15} minutes`,
+		`Masked input: single ${dialog.single} · multiple ${dialog.multiple} · ${dialog.mask} · ${dialog.submit} (G always reviews)`,
 		`Reference tools: ${config.enablePlaceholderSubstitution ? config.referenceTools?.join(", ") || "none" : "disabled"}`,
 		"Temporary, external and stdin bindings require approval on each use.",
 		`vault_exec approval: ${config.execApproval ?? "ask"}${trustedList.length > 0 ? ` (trusted: ${trustedList.join(", ")})` : ""}`,
@@ -924,7 +927,7 @@ async function handleAdd(
 			ctx.ui.notify("Masked credential entry requires a TUI. Do not paste secrets into chat.", "warning");
 			return;
 		}
-		secretValue = (await askMasked(controller,ctx,[id],"Save to persistent vault",signal))?.[0];
+		secretValue = (await askMasked(controller,ctx,{kind:"persistent",items:[{id}]},signal))?.[0];
 		if (!secretValue) return;
 	}
 

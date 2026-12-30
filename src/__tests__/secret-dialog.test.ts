@@ -4,7 +4,9 @@ import { SecretDialog } from "../ui/secret-dialog.js";
 
 function open(signal?: AbortSignal) {
 	const done = vi.fn();
-	const ui = new SecretDialog(["account","token"], "Temporary • 15 minutes", done, () => {}, signal);
+	// Preserve the original immediate-submit keyboard contract under the explicit S1 policy.
+	const ui = new SecretDialog({kind:"temporary", minutes:15, items:[{id:"account"},{id:"token"}]},
+		{single:"B",multiple:"E",mask:"M1",submit:"S1"}, done, () => {}, signal);
 	ui.focused = true;
 	return {ui,done};
 }

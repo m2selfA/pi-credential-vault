@@ -58,7 +58,7 @@ Importing `auth.json` is optional. Back up the original first. `/vault import` l
 ## Asking without pasting into chat
 
 1. Use the interactive Pi TUI. Tell the agent the purpose and service, **not** the password. It should check `vault_list`, use an existing ID if possible, or ask via `vault_ask`.
-2. Check the request before entering a value in the **Pi Vault** dialog. Tab/Shift+Tab change fields; Enter submits; blank skips a field; Esc cancels all. Bracketed paste strips one final line ending. Embedded control characters or oversize input cancel capture. Avoid plaintext `--value`/`--key` flags: legacy scripted calls still accept them, but command history may retain them.
+2. Check the request before entering a value in the **Pi Vault** dialog. Tab/Shift+Tab change fields; blank skips a field; Esc cancels all. By default Enter submits a single item, but opens **review** for multiple items. Review starts on `返回编辑` (edit); select `确认提交` with Tab, then press Enter to submit. Bracketed paste strips one final line ending. Embedded control characters or oversize input cancel capture. Avoid plaintext `--value`/`--key` flags: legacy scripted calls still accept them, but command history may retain them.
 3. The agent receives a `tmp:` ID, inferred environment name and expiry, not the supplied text. Inspect the directory, full command, destinations and binding names before allowing a use. If a client reads a password from stdin, choose `stdinCredential`; otherwise use a documented environment variable. Only approve a program you trust.
 4. `/vault forget tmp:registry` revokes that temporary key. Alternatively `vault_save` can propose a *new* permanent ID with `execPolicy: "ask"`. Denials leave the temporary ID alone. A verified save retires it. After an ambiguous write error, inspect the backend before retrying.
 
@@ -74,6 +74,15 @@ Example **tool inputs** (not shell commands). Use the ID actually returned by `v
 
 `stdinCredential` sends the exact UTF-8 bytes then EOF, **no extra newline**. It does not also bind that value to the environment unless explicitly requested. This does not answer `/dev/tty`, interactive SSH, MFA or arbitrary mid-command prompts. A trusted CLI may persist its own credentials. A child and its descendants can access injected data. No credential is exported to Pi's parent environment by these flows.
 
+## Framed input
+
+Run `/vault` in the Pi terminal. Use the arrow keys and Enter to cycle the four **Input** settings; Esc exits settings and saves the selection. `/vault show` reports the active choices. The new defaults do not require an edit to existing settings. The choices belong to the user, not to `vault_ask` arguments.
+
+- **Single** (default **B**) and **multiple** (default **E**) select a layout independently. A = compact, B = stacked card, C = centered overlay, D = one-at-a-time wizard, E = checklist, F = read the request before entering anything, G = always review, H = two columns. On narrow screens C keeps its input ownership but uses the card layout; H stacks. All views use a closed border when space permits.
+- **Mask**: **M1** caps feedback at eight dots. M2 adds an exact grapheme count; M3 only distinguishes empty from filled. M3 still displays metadata and does not prevent observation of typing. The short-input note refers to literal-only filtering, not password strength.
+- **Submit**: S1 submits immediately, **S2** reviews multiple items, S3 reviews every submission. G overrides S1/S2 and always reviews. In D with S2/S3, Enter advances until the last field. F starts on a read-only page; press Enter before typing. Bracketed paste on a read-only page cancels the request. Review lists proposed references, not credentials already created. When the list spans pages, step through it with PgDn; confirmation is available only on the last page. Resizing the dialog or losing Pi focus resets the review. A second Enter alone goes back to editing.
+- **Controls**: Ctrl+U clears the current field. Esc/Ctrl+C cancels the whole input. Use PgUp/PgDn for long context. If the window is too small, enlarge it before typing. `/vault add` uses the same single-item display preferences but clearly labels permanent storage. Collecting a temporary reference never grants permission to run a command or save it permanently.
+
 ## Configuration
 
 Settings live under the `pi-credential-vault` key in `~/.pi/agent/settings.json`:
@@ -83,6 +92,7 @@ Settings live under the `pi-credential-vault` key in `~/.pi/agent/settings.json`
   "pi-credential-vault": {
     "backend": "age",
     "managedProviders": "all",
+    "secretDialog": { "single": "B", "multiple": "E", "mask": "M1", "submit": "S2" },
     "excludeProviders": ["openai-codex"],
     "injectPromptContext": true,
     "age": {

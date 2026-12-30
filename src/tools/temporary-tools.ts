@@ -25,8 +25,9 @@ export function registerTemporaryTools(pi: ExtensionAPI, controller: VaultContro
 				throw new Error("Invalid or already active temporary credential. Use a distinct ID.");
 			}
 			const minutes = config.ephemeralLifetimeMinutes ?? 15;
-			const values = await askMasked(controller,ctx,items.map(i => `${i.id}${i.description ? ` (${i.description})` : ""}`),
-				`Temporary • ${minutes} min • encrypted session • ${params.reason ?? "Agent request"}`,signal);
+			const values = await askMasked(controller, ctx, {
+				kind: "temporary", minutes, reason: params.reason, items,
+			}, signal);
 			const provided: Array<{id:string;envVar:string;expiresAt:number}> = [];
 			const skipped: string[] = [];
 			const cancelled = !values || !!signal?.aborted;

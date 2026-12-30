@@ -158,6 +158,8 @@ export interface ExternalSourcesConfig {
 }
 
 export interface VaultConfig {
+	/** Local masked entry choices; absent in settings predating the framed dialog. */
+	readonly secretDialog?: Partial<import("./config/dialog.js").DialogPreferences>;
 	readonly externalSources?: ExternalSourcesConfig;
 	/** Active backend type. Default: age */
 	readonly backend: BackendType;

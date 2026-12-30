@@ -22,6 +22,7 @@ import type {
 } from "../types.js";
 import { normalizeExternalSources } from "../services/external-sources.js";
 import { DEFAULT_CONFIG, SETTINGS_KEY } from "./defaults.js";
+import { dialogPreferences } from "./dialog.js";
 
 function getSettingsFile(): string {
 	return join(getAgentDir(), "settings.json");
@@ -113,6 +114,7 @@ export function normalizeConfig(raw: unknown): VaultConfig {
 
 	return {
 		backend: normalizeBackendType(obj.backend),
+		secretDialog: dialogPreferences(obj.secretDialog),
 		ephemeralLifetimeMinutes: typeof obj.ephemeralLifetimeMinutes === "number" && Number.isInteger(obj.ephemeralLifetimeMinutes)
 			&& obj.ephemeralLifetimeMinutes >= 1 && obj.ephemeralLifetimeMinutes <= 1440
 			? obj.ephemeralLifetimeMinutes : DEFAULT_CONFIG.ephemeralLifetimeMinutes,

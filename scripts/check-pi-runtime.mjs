@@ -13,6 +13,32 @@ const sample = "synthetic-conpty-92c015", toSave = "synthetic-storage-58af43";
 const hasSensitiveText = text => ["conpty-92c015","storage-58af43","fake-source-","fixture-otp-","private-cli-error"].some(s => text.includes(s));
 const must = (condition,label) => {if (!condition) throw new Error(label)};
 const mode = process.argv[2];
+// The longest success record is 111 cells with PROBE_DIAG. ConPTY may repaint
+// column 110 after wrapping. Keep the payload intact and shorten its wire label.
+const shortPrefix = "PV:";
+function readPtyDiagnostics(transcript) {
+	const plain = transcript.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "").replaceAll(sample,"[synthetic]");
+	const diagnostics = [];
+	let valid = true;
+	for (const line of plain.split(/[\r\n]/)) {
+		if (line.includes("CHECK_FAILED")) {
+			diagnostics.push(line.slice(0,320));
+			valid = false;
+		}
+		const tag = [shortPrefix, "PROBE_DIAG"].find(s => line.includes(s + " "));
+		if (!tag) continue;
+		const json = line.slice(line.indexOf(tag + " ") + tag.length + 1);
+		try {
+			JSON.parse(json);
+			diagnostics.push("PROBE_DIAG " + json);
+		} catch {
+			valid = false;
+			diagnostics.push("INVALID_PROBE_DIAG");
+		}
+	}
+	return {diagnostics, diagnosticsComplete:valid && diagnostics.length === 5};
+}
+const overlayProbe = process.argv.includes("--overlay");
 const sdkIndex = process.argv.indexOf("--sdk");
 const sdkRoot = sdkIndex < 0 ? undefined : resolve(process.argv[sdkIndex+1]);
 // Only the harness process is modified. Never send ambient credentials into
@@ -23,27 +49,35 @@ for (const k of Object.keys(process.env)) {
 if (mode === "--pty") {
 	const pty = createRequire(import.meta.url)(process.argv[3] || "node-pty");
 	const env = process.env;
-	const child = pty.spawn(process.execPath,[script,"--child",...(sdkRoot?["--sdk",sdkRoot]:[])],{name:"xterm-256color",cwd:process.cwd(),env,cols:110,rows:29,useConpty:true});
-	let transcript = "", sent = false, masked = false, timedOut = false;
+	const child = pty.spawn(process.execPath,[script,"--child",...(sdkRoot?["--sdk",sdkRoot]:[]),...(overlayProbe?["--overlay"]:[])],{name:"xterm-256color",cwd:process.cwd(),env,cols:110,rows:29,useConpty:true});
+	let transcript = "", sent = false, masked = false, reviewed = false, confirmed = false, timedOut = false;
 	const watchdog = setTimeout(() => { timedOut = true; child.kill(); },45000);
 	child.onData(chunk => {
 		transcript += chunk;
-		if (!sent && transcript.includes("Pi Vault")) {
+		const plain = transcript.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g,"");
+		if (!sent && plain.includes("Pi Vault") && plain.includes("Enter 核对")) {
 			sent = true;
 			child.write(`\x1b[200~${sample}\r\n\x1b[201~\t\x1b[200~${toSave}\x1b[201~`);
-		} else if (sent && !masked && (transcript.match(/••••/g) ?? []).length >= 2) {
+		} else if (sent && !masked && plain.includes("••••••••") && plain.includes(overlayProbe ? "凭据：persist" : "已填 2/2")) {
 			masked = true;
+			child.write("\r");
+		} else if (masked && !reviewed && plain.includes("tmp:probe") && plain.includes("> 返回编辑")) {
+			reviewed = true;
+			child.write("\t");
+		} else if (reviewed && !confirmed && plain.includes("> 确认提交")) {
+			confirmed = true;
 			child.write("\r");
 		}
 	});
 	child.onExit(({exitCode}) => {
 		clearTimeout(watchdog);
-		const result = {exitCode,sent,masked,timedOut,sdk:transcript.match(/SDK_VERSION ([0-9.]+)/)?.[1],bytes:Buffer.byteLength(transcript),
+		const {diagnostics, diagnosticsComplete} = readPtyDiagnostics(transcript);
+		const result = {exitCode,sent,masked,reviewed,confirmed,overlay:overlayProbe,focusRestored:transcript.includes("OVERLAY_FOCUS_OK"),timedOut,sdk:transcript.match(/SDK_VERSION ([0-9.]+)/)?.[1],bytes:Buffer.byteLength(transcript),
 			leaked:hasSensitiveText(transcript) || hasSensitiveText(transcript.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g,"")),
 			completed:transcript.includes("VAULT_RUNTIME_OK"),
-			milestones:transcript.match(/STEP_[A-Z_]+/g) ?? [], diagnostics:transcript.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "").replaceAll(sample,"[synthetic]").split(/[\r\n]/).filter(l=>l.includes("CHECK_FAILED") || l.includes("PROBE_DIAG")).map(l=>l.slice(0,320))};
+			milestones:transcript.match(/STEP_[A-Z_]+/g) ?? [], diagnostics, diagnosticsComplete};
 		console.log(JSON.stringify(result));
-		process.exit(!exitCode && sent && masked && !result.leaked && !timedOut && result.completed ? 0 : 1);
+		process.exit(exitCode === 0 && diagnosticsComplete && sent && masked && reviewed && confirmed && !result.leaked && !timedOut && result.completed && (!overlayProbe || result.focusRestored) ? 0 : 1);
 	});
 } else {
 	const root = mkdtempSync(join(tmpdir(),"vault-runtime-"));
@@ -59,7 +93,7 @@ if (mode === "--pty") {
 		mkdirSync(agentDir); mkdirSync(cwd);
 		const identityPath = join(root,"identity"),vaultPath = join(agentDir,"synthetic.age");
 		writeFileSync(identityPath, await generateIdentity(), {mode:0o600});
-		writeFileSync(join(agentDir,"settings.json"),JSON.stringify({defaultTools:process.platform === "win32" ? ["+powershell"] : undefined,"pi-credential-vault":{backend:"age",managedProviders:"all",age:{identityPath,vaultPath},referenceTools:["synthetic_http"],externalSources:{
+		writeFileSync(join(agentDir,"settings.json"),JSON.stringify({defaultTools:process.platform === "win32" ? ["+powershell"] : undefined,"pi-credential-vault":{backend:"age",managedProviders:"all",secretDialog:overlayProbe ? {multiple:"C"} : undefined,age:{identityPath,vaultPath},referenceTools:["synthetic_http"],externalSources:{
 			dotenv:[{id:"service",file:".env.runtime",key:"EXAMPLE_TOKEN"}],
 			onePassword:{executable:process.execPath,account:"fixture.example",vaults:["Demo"],
 				items:[{id:"otp",envVar:"EXAMPLE_OTP",reference:"op://Demo/Local/one-time password?attribute=otp"}]}
@@ -93,12 +127,43 @@ if (mode === "--pty") {
 			return choices.includes("Allow once") ? "Allow once" : "Deny";
 		}
 		await session.bindExtensions({mode:"tui",onError:e=>errors.push([e.event,String(e.error).replaceAll(sample,"[synthetic]").slice(0,130),e.stack?.split("\n").slice(1,6)]),uiContext:{setStatus(){},notify(){},select:choose,
-			async custom(factory) {
-				if (mode !== "--child") return [sample,toSave];
+			async custom(factory,options) {
+				must(Boolean(options?.overlay) === overlayProbe,"DIALOG_MODE");
+				if (mode !== "--child") {
+					let captured;
+					const ui = factory({terminal:{rows:26},requestRender(){}},{},{},v => {captured = v});
+					ui.focused = true;
+					const screen = () => ui.render(48).join("\n");
+					must(screen().includes("Enter 核对"),"DIALOG_DEFAULT");
+					ui.handleInput(sample); ui.handleInput("\t"); ui.handleInput(toSave);
+					must(!hasSensitiveText(screen()) && screen().includes("••••••••"),"DIALOG_MASK");
+					ui.handleInput("\r");
+					must(!captured && screen().includes("> 返回编辑") && screen().includes("tmp:probe"),"DIALOG_REVIEW");
+					ui.handleInput("\t");
+					must(!captured && screen().includes("> 确认提交"),"DIALOG_CONFIRM");
+					ui.handleInput("\r");
+					must(captured?.[0] === sample && captured?.[1] === toSave,"DIALOG_CAPTURE");
+					return captured;
+				}
 				return new Promise(resolve => {
 					const tui = terminal = new TuiMainScreen(new ProcessTerminal());
-					const dialog = factory(tui,{}, {},values => {tui.stop();terminal=undefined;resolve(values)});
-					tui.addChild(dialog); tui.setFocus(dialog); tui.start();
+					let handle, leakedKeys = 0;
+					const underlay = {focused:false,render:()=>["Underlying editor"],invalidate(){},handleInput(){leakedKeys++}};
+					const dialog = factory(tui,{}, {},values => {
+						// This test host owns the handle, not the extension being tested.
+						const held = handle?.isFocused();
+						handle?.hide();
+						tui.stop(); terminal=undefined;
+						if (held && underlay.focused && !leakedKeys) console.log("OVERLAY_FOCUS_OK");
+						resolve(values);
+					});
+					if (overlayProbe) {
+						tui.addChild(underlay); tui.setFocus(underlay);
+						handle = tui.showOverlay(dialog, options.overlayOptions);
+					} else {
+						tui.addChild(dialog); tui.setFocus(dialog);
+					}
+					tui.start();
 				});
 			}
 		}});
@@ -155,7 +220,7 @@ if (mode === "--pty") {
 		const result = messages.find(m=>m.role === "toolResult" && m.toolCallId === "offline-probe");
 		const persistedRequest = messages.find(m=>m.role === "assistant" && m.content?.[0]?.id === "offline-probe");
 		const unsafe = [disk,...prompts,...events,JSON.stringify(agent.state.messages)].some(s=>s.includes(sample));
-		console.log("PROBE_DIAG",JSON.stringify({turns,received,events:events.length,persistedRequest:!!persistedRequest,persistedResult:!!result,unsafe}));
+		console.log(mode === "--child" ? shortPrefix : "PROBE_DIAG",JSON.stringify({turns,received,events:events.length,persistedRequest:!!persistedRequest,persistedResult:!!result,unsafe}));
 		must(turns === 2 && received && !unsafe && events.length >= 2,"AGENT_LOOP");
 		must(!result?.isError && result?.content?.[0]?.text === "Bearer [REDACTED]" && persistedRequest?.content[0].arguments.header === request.header,"MODEL_HISTORY");
 		must(prompts[1].includes("Bearer [REDACTED]") && prompts[1].includes(request.header),"MODEL_CONTEXT");

@@ -1,8 +1,12 @@
 // Late tool results may arrive even after expiry. These sensitive patterns
 // stay in the JS heap until process exit. This registry is not an auth store.
+export function literalOnly(value: string): boolean {
+	return Array.from(value).length < 8;
+}
+
 function variants(value: string): Set<string> {
 	const forms = new Set([value]);
-	if (Array.from(value).length < 8) return forms;
+	if (literalOnly(value)) return forms;
 	const bytes = Buffer.from(value, "utf8");
 	const hex = bytes.toString("hex");
 	const uri = encodeURIComponent(bytes.toString("utf8"));

@@ -582,6 +582,80 @@ describe("vaultExtension tools, prompt injection, and commands", () => {
 		await expect(h.tools.get("vault_describe")!.execute("raise", { id: "probe", execPolicy: "auto" }, undefined, undefined, h.ctx)).rejects.toThrow(/trust|policy/i);
 	});
 
+	it("persists choices from the real settings list and reopens a configured overlay", async () => {
+		const { initTheme } = await import("@earendil-works/pi-coding-agent");
+		initTheme("dark", false);
+		const h = createFakePiHarness();
+		Object.assign(h.ctx, {mode:"tui",hasUI:true});
+		await vaultExtension(h.pi);
+		const previous = JSON.parse(readFileSync(settingsPath,"utf8"));
+		const passthrough = (_: string, s: string) => s;
+		Object.assign(h.ctx.ui,{custom:async (factory: Function) => {
+			const done = vi.fn();
+			const panel = factory({}, {fg:passthrough, bold:(s:string)=>s}, {}, done);
+			const down = () => panel.handleInput("\x1b[B");
+			for (let i=0;i<3;i++) down();
+			for (let i=0;i<4;i++) {
+				panel.handleInput("\r");
+				if (i<3) down();
+			}
+			panel.handleInput("\x1b");
+			expect(done).toHaveBeenCalledTimes(1);
+		}});
+		await h.commands.get("vault")!.handler("",h.ctx);
+		const disk = JSON.parse(readFileSync(settingsPath,"utf8"));
+		expect(disk).toMatchObject(previous);
+		expect(disk["pi-credential-vault"].secretDialog).toEqual({single:"C",multiple:"F",mask:"M2",submit:"S3"});
+		const reopened = createFakePiHarness();
+		Object.assign(reopened.ctx,{mode:"tui",hasUI:true});
+		await vaultExtension(reopened.pi);
+		Object.assign(reopened.ctx.ui,{custom:async (factory:Function, options:unknown) => {
+			expect(options).toMatchObject({overlay:true,overlayOptions:{anchor:"center",width:60}});
+			const done = vi.fn();
+			const ui = factory({requestRender(){},terminal:{rows:25}}, {}, {}, done);
+			ui.focused = true;
+			ui.render(60);
+			ui.handleInput("synthetic");
+			expect(ui.render(60).join("\n")).toContain("9字素");
+			ui.handleInput("\r");
+			expect(done).not.toHaveBeenCalled();
+			expect(ui.render(60).join("\n")).toContain("确认提交");
+			ui.handleInput("\x1b");
+			expect(done).toHaveBeenCalledWith(undefined);
+		}});
+		const r = await reopened.tools.get("vault_ask")!.execute("configured",{items:[{id:"test"}]},undefined,undefined,reopened.ctx);
+		expect(r.structuredContent).toMatchObject({cancelled:true,provided:[]});
+	});
+
+	it("requires explicit confirmation from the actual default multi-item component before sealing", async () => {
+		const h = createFakePiHarness();
+		Object.assign(h.ctx,{mode:"tui",hasUI:true});
+		await vaultExtension(h.pi);
+		const original = h.branch.length;
+		Object.assign(h.ctx.ui,{custom: async (factory: Function) => {
+			const done = vi.fn();
+			const ui = factory({requestRender() {}, terminal:{rows:32}}, {}, {}, done);
+			ui.focused = true;
+			ui.render(48);
+			ui.handleInput("synthetic-reviewed");
+			ui.handleInput("\r");
+			expect(done).not.toHaveBeenCalled();
+			expect(h.branch).toHaveLength(original);
+			const review = ui.render(48).join("\n");
+			expect(review).toContain("tmp:trial");
+			expect(review).toContain("跳过");
+			expect(review).not.toContain("synthetic-reviewed");
+			ui.handleInput("\t");
+			ui.render(48);
+			ui.handleInput("\r");
+			expect(done).toHaveBeenCalledTimes(1);
+			return done.mock.calls[0]![0];
+		}});
+		const result = await h.tools.get("vault_ask")!.execute("review", {items:[{id:"trial"},{id:"empty"}]}, undefined, undefined, h.ctx);
+		expect(result.structuredContent).toMatchObject({provided:[{id:"tmp:trial"}],skipped:["empty"],cancelled:false});
+		expect(JSON.stringify([h.branch,result])).not.toContain("synthetic-reviewed");
+	});
+
 	it("asks via a masked dialog, accepts stdin only, redacts echoed output, and revokes", async () => {
 		const h = createFakePiHarness();
 		Object.assign(h.ctx,{mode:"tui",hasUI:true});

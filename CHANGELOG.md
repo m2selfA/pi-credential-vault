@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Add framed masked input with eight layouts, three feedback modes and three submit policies. Configure single and multiple requests independently in `/vault` or `secretDialog` in settings. Defaults: B, E, M1, S2.
+- Enter now reviews multi-item requests by default. Page through long lists and select confirmation with Tab before submitting. Focus loss or resize resets the choice. Use S1 for the prior immediate-submit behavior (except G).
+- Keep the active ID, mask, cursor and keyboard actions separate from long descriptions. Use the same code-point threshold as the redaction registry for the short-value notice.
+
 ## [1.2.0]
 
 - Protect existing age identities during `/vault setup`. Failed decryption is not a reason to replace an identity. See [Security](SECURITY.md) for recovery guidance.

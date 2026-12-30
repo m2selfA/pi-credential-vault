@@ -14,6 +14,9 @@ import {
 } from "@earendil-works/pi-tui";
 import type { BackendType, ExecApprovalMode, VaultConfig } from "../types.js";
 import type { VaultController } from "./controller.js";
+import { LAYOUTS, MASKS, SUBMITS, dialogPreferences } from "./dialog.js";
+
+const layoutHelp = "A compact · B card · C centered · D wizard · E checklist · F preflight · G always review · H split";
 
 const BACKEND_VALUES: BackendType[] = ["age", "keychain", "passthrough"];
 const EXEC_APPROVAL_VALUES: ExecApprovalMode[] = ["ask", "always", "auto"];
@@ -29,6 +32,7 @@ function createSettingsItems(config: VaultConfig): SettingItem[] {
 		config.injectPromptContext !== false ? "enabled" : "disabled";
 	const execApproval = config.execApproval ?? "ask";
 	const trustedCount = (config.trustedExecCredentials ?? []).length;
+	const dialog = dialogPreferences(config.secretDialog);
 
 	return [
 		{
@@ -53,6 +57,10 @@ function createSettingsItems(config: VaultConfig): SettingItem[] {
 			currentValue: String(config.ephemeralLifetimeMinutes ?? 15),
 			values: ["1","5","15","30","60","240","1440"],
 		},
+		{ id: "dialog.single", label: "Input · single", description: layoutHelp, currentValue: dialog.single, values: [...LAYOUTS] },
+		{ id: "dialog.multiple", label: "Input · multiple", description: layoutHelp, currentValue: dialog.multiple, values: [...LAYOUTS] },
+		{ id: "dialog.mask", label: "Input · mask", description: "M1 up to eight dots · M2 exact grapheme count · M3 hide length", currentValue: dialog.mask, values: [...MASKS] },
+		{ id: "dialog.submit", label: "Input · submit", description: "S1 immediate · S2 review multiple · S3 always review. G always reviews.", currentValue: dialog.submit, values: [...SUBMITS] },
 		{
 			id: "enablePlaceholderSubstitution",
 			label: "Tool references",
@@ -99,6 +107,11 @@ function applyChange(
 	id: string,
 	newValue: string,
 ): VaultConfig {
+	if (id.startsWith("dialog.")) {
+		const field = id.slice(7);
+		if (!["single", "multiple", "mask", "submit"].includes(field)) return config;
+		return { ...config, secretDialog: dialogPreferences({ ...config.secretDialog, [field]: newValue }) };
+	}
 	if (id === "backend" && BACKEND_VALUES.includes(newValue as BackendType)) {
 		return { ...config, backend: newValue as BackendType };
 	}
@@ -144,7 +157,7 @@ export async function openVaultSettingsPanel(
 			new Text(
 				theme.fg(
 					"dim",
-					"Configure credential storage backend, prompt descriptions, and provider scope.",
+					"Configure credential storage, masked input, approvals and provider scope.",
 				),
 				1,
 				0,
