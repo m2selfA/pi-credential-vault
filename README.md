@@ -159,6 +159,8 @@ Example opt-in configuration under the `pi-credential-vault` settings key. Repla
 
 `vault_exec` redacts its returned stdout/stderr. Except for explicit MCP output grants, for **known** values `tool_result` also cleans content, details and structured results. It can scrub a single validated SDK shell log (`pi-bash-…log` or `pi-powershell-…log`, up to 16 MiB) after completion. Unverifiable output is withheld, not evidence the original file was erased. The context hook skips system messages and preserves previously sent prefixes by redaction generation. Keep IDs, descriptions, locators, tags, commands and paths non-secret. They may be shown to the model.
 
+When filtering is active, a recognized nested Fabric Bash or PowerShell background handoff returns `taskId`, `running`, and a `FABRIC_TASK_METADATA_ONLY` notice. Vault omits the snapshot and log path rather than opening a log that Fabric may still be writing. This does not sanitize Fabric's own files or notifications. Submission is not command success: check the task's terminal status and exit code separately. Malformed or conflicting paths are still rejected.
+
 Patterns cover literal values and, from eight code points, common JSON, percent, hex, base64 and base64url forms. Short values receive literal matching only. Redaction patterns can retain sensitive strings in this process even after revocation. Filtering does **not** cover every transform, split stream, partial update, clipboard, original user input, already recorded session, arbitrary file, other extension or network transfer. It is not a sandbox. If a secret has been pasted in chat, rotate it rather than relying on this filter.
 
 ## MCP output policy

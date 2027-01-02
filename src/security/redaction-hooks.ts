@@ -134,7 +134,32 @@ function mcpPreview(event: Result, path: string, registry: RedactionRegistry): T
 	};
 }
 
-type Result = ToolResultEventResult & { toolName: string };
+type Result = ToolResultEventResult & { toolName: string; toolCallId?: string; parentToolCallId?: string };
+
+// Fabric reports an active writer, not a completed SDK log. Never open it or
+// relay its path, snapshot or other caller-controlled fields. A failed result
+// here can abort sibling submissions before they detach from the parent.
+function fabricReceipt(event: Result, path: string, registry: RedactionRegistry): ToolResultEventResult | undefined {
+	if ((event.toolName !== "bash" && event.toolName !== "powershell") || event.isError ||
+		!event.parentToolCallId || !event.toolCallId?.startsWith("fabric_") || event.structuredContent !== undefined ||
+		!/^pi-fabric-shell-[a-zA-Z0-9]{6}$/.test(basename(dirname(path))) ||
+		path !== resolve(tmpdir(), basename(dirname(path)), "output.log")) return;
+
+	const details = event.details;
+	if (!plain(details) || Object.hasOwn(details, "full_output_path")) return;
+	const field = (key: string) => Object.getOwnPropertyDescriptor(details, key)?.value as unknown;
+	const taskId = field("taskId"), running = field("running"), elapsed = field("elapsedMs");
+	if (field("fullOutputPath") !== path || field("logPath") !== path || typeof running !== "boolean" ||
+		typeof elapsed !== "number" || !Number.isSafeInteger(elapsed) || elapsed < 0 ||
+		typeof taskId !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(taskId) ||
+		registry.text(taskId) !== taskId) return;
+
+	return {
+		content: [{type: "text", text: `Task ${taskId}: ${running ? "running" : "ended"}. Vault omitted live output. Check the task result for exit status.`}],
+		details: {taskId, running, degraded: true, reason: "FABRIC_TASK_METADATA_ONLY"},
+	};
+}
+
 export async function cleanToolResult(event: Result, registry: RedactionRegistry, preview = false): Promise<ToolResultEventResult> {
 	try {
 		const paths = new Set<string>();
@@ -151,6 +176,8 @@ export async function cleanToolResult(event: Result, registry: RedactionRegistry
 		if (paths.size > 1) throw new OutputFault("OUTPUT_PATH_UNTRUSTED");
 		for (const path of paths) {
 			if (preview && event.toolName.startsWith("mcp__")) return mcpPreview(event,path,registry);
+			const receipt = fabricReceipt(event, path, registry);
+			if (receipt) return receipt;
 			await scrubFile(path, event.toolName, registry);
 		}
 		return {
