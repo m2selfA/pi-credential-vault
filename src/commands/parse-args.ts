@@ -9,6 +9,7 @@ const SUBCOMMANDS = [
 	"show",
 	"verify",
 	"providers",
+	"mcp",
 	"setup",
 	"import",
 	"export",
@@ -179,6 +180,8 @@ export function getSubcommands(): readonly Subcommand[] {
 
 export function getSubcommandDescription(cmd: Subcommand): string {
 	switch (cmd) {
+		case "mcp":
+			return "Manage MCP server output and call policies";
 		case "show":
 			return "Backend status, stored credentials with descriptions, and managed providers";
 		case "verify":

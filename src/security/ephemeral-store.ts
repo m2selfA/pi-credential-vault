@@ -134,6 +134,9 @@ export class EphemeralStore {
 			return {entry:{...held.entry}, expiresAt:held.record.expiresAt, keyId:held.record.keyId};
 		} catch { this.active.delete(id); return undefined; }
 	}
+	activeIds() {
+		return [...this.active].filter(([,h])=>h.record.expiresAt>Date.now()).map(([id])=>id);
+	}
 	list() {
 		return [...this.active.keys()].flatMap(id => {
 			const item = this.get(id);

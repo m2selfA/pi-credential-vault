@@ -40,8 +40,11 @@ function transform(data: unknown, lookup: (id:string) => string, depth = 0): unk
 	}));
 }
 
-export function installReferenceHook(pi: ExtensionAPI,controller: VaultController,temporary: EphemeralStore,grants: ExternalGrants): void {
+export function installReferenceHook(pi: ExtensionAPI,controller: VaultController,temporary: EphemeralStore,grants: ExternalGrants,
+	beforeCall?: (event:import("@earendil-works/pi-coding-agent").ToolCallEvent)=>{block:boolean;reason:string}|undefined): void {
 	pi.on("tool_call",async (event,ctx) => {
+		const blocked = beforeCall?.(event);
+		if (blocked) return blocked;
 		try {
 			const input = event.input, original = JSON.stringify(input);
 			if (!original.includes(MARKER)) return;

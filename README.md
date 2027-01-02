@@ -157,9 +157,35 @@ Example opt-in configuration under the `pi-credential-vault` settings key. Repla
 
 ## What filtering protects
 
-`vault_exec` redacts its returned stdout/stderr. For **known** values, `tool_result` also cleans content, details and structured results. It can scrub a single validated SDK shell log (`pi-bash-…log` or `pi-powershell-…log`, up to 16 MiB) after completion. Unverifiable output is withheld, not evidence the original file was erased. The context hook skips system messages and preserves previously sent prefixes by redaction generation. Keep IDs, descriptions, locators, tags, commands and paths non-secret. They may be shown to the model.
+`vault_exec` redacts its returned stdout/stderr. Except for explicit MCP output grants, for **known** values `tool_result` also cleans content, details and structured results. It can scrub a single validated SDK shell log (`pi-bash-…log` or `pi-powershell-…log`, up to 16 MiB) after completion. Unverifiable output is withheld, not evidence the original file was erased. The context hook skips system messages and preserves previously sent prefixes by redaction generation. Keep IDs, descriptions, locators, tags, commands and paths non-secret. They may be shown to the model.
 
 Patterns cover literal values and, from eight code points, common JSON, percent, hex, base64 and base64url forms. Short values receive literal matching only. Redaction patterns can retain sensitive strings in this process even after revocation. Filtering does **not** cover every transform, split stream, partial update, clipboard, original user input, already recorded session, arbitrary file, other extension or network transfer. It is not a sandbox. If a secret has been pasted in chat, rotate it rather than relying on this filter.
+
+## MCP output policy
+
+With active redaction rules, Pi 1.12's native MCP text results over 20 KiB can have a `pi-mcp-*.txt` attachment. Default `redact` reconstructs a bounded UTF-8 preview **from the cleaned complete in-memory text**, drops the file link and reports `MCP_PREVIEW_ONLY`. The cleaned structured result remains available to scripts. This is not permission to open or rewrite MCP files. Mixed/unsupported attachments, invalid data and ambiguous redacted keys fail closed. `strict` keeps the old file rejection. With no known secrets the redaction hook normally does not process output. `deny` still blocks calls.
+
+- `/vault mcp list` and `/vault mcp explain <server>` show policies and tool exceptions.
+- `/vault mcp deny <server>` blocks Pi tool calls before reference expansion. `/vault mcp strict <server>` selects strict processing. Both change the user policy after confirmation.
+- `/vault mcp allow <server>` requires a local TUI selection (session or persistent) and confirmation. A conflicting deny/strict entry must be reset first. **Raw output may disclose credentials to tools, the model and history.** There are no default exemptions.
+- `/vault mcp reset <server>` removes the server grant or restriction (including a session grant); explicit tool overrides remain. It does not retract past data. Session grants expire on session start/reload.
+
+Example inside `pi-credential-vault` in user `settings.json`:
+
+```json
+"mcpPolicy": {
+  "default": "redact",
+  "denylist": ["blocked-demo"],
+  "strictList": ["sensitive-demo"],
+  "toolOverrides": {"demo": {"publish": "deny", "read_private": "strict"}}
+}
+```
+
+Use the command to generate `allowlist` and `bindings`; a name alone never grants passthrough. Rule precedence: deny → strict → explicit redact (never relaxes a strict default) → verified grant → default (`redact` or `strict`). Tool names are Pi's registered suffixes after namespace normalization, not display labels. Reload after manual edits. Invalid policy syntax blocks MCP calls and Vault settings writes until repaired.
+
+Grants require `builtin:mcp` namespace metadata, user `mcp.json` and a stable endpoint (literal HTTP(S) URL without credentials/query/fragment or absolute stdio path plus args and working directory). Same-name project entries, even exposure overrides, disqualify grants. Missing provenance falls back to strict filtering, not name-based trust. The plugin checks configuration fingerprints, not executable bytes or live server ownership. Global resource tools never inherit output exemptions. A nested result can be exempt, but the parent tool is filtered separately. Only exact unmodified direct content in this session can retain the exemption in model context.
+
+Offline verification with Pi 1.12: `node scripts/check-mcp-runtime.mjs <absolute-pi-package-root> [absolute-node-pty-package-root]`. It uses a synthetic stdio server, synthetic credential and isolated settings. The optional terminal run drives the Pi editor through ConPTY. No model calls or GitHub account are needed.
 
 ## Provider ownership
 
@@ -170,6 +196,8 @@ The contract has two parts. A publisher announces the provider ID before registr
 The vault currently supplies credentials through its own provider wrapper. A transport owner that wants vault-backed credentials must expose an auth composition hook before the vault can attach a resolver. `openai-codex` currently keeps native Pi OAuth, so add `openai-codex` to `excludeProviders` when its credential must remain in Pi's native auth store.
 
 ## Commands
+
+Type `/vault ` to see the native Pi menu. Use ↑/↓, Tab to fill an item, and Esc to dismiss it. For example: `/vault mc` → Tab → `al` → Tab → a server prefix → Tab. Tab does not grant access. Suggestions use command names, flags, IDs and policy summaries only. Persistent ID enumeration uses the backend list operation, which may open the encrypted store; command completion does not request individual secret values. Keep IDs non-sensitive.
 
 | Command | Behavior |
 |---|---|

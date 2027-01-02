@@ -31,6 +31,11 @@ export class ExternalGrants {
 		const grant = this.grants.get(id);
 		return grant && grant.expiresAt > Date.now() && grant.root === root ? grant : undefined;
 	}
+	activeIds(cwd:string) {
+		this.refresh();
+		const root=realpathSync(cwd);
+		return [...this.grants.keys()].filter(id=>this.active(id,root));
+	}
 	list(cwd:string,query?:string) {
 		this.refresh();
 		const root = realpathSync(cwd);

@@ -29,6 +29,7 @@ import {
 	reconcileProvidersFromRegistry,
 	releaseVaultOwnedProviders,
 } from "./providers/override.js";
+import { McpAccess } from "./security/mcp-policy.js";
 import { installRedactionHooks } from "./security/redaction-hooks.js";
 import { redactions } from "./security/redaction-registry.js";
 import { extractSecretValues, listCredentialSummaries } from "./services/vault-service.js";
@@ -37,7 +38,8 @@ import type { VaultExtensionApi } from "./types.js";
 
 export default async function vaultExtension(pi: ExtensionAPI): Promise<void> {
 	const controller = createVaultController();
-	installRedactionHooks(pi);
+	const access = new McpAccess(pi,controller,getAgentDir());
+	const beforeCall = installRedactionHooks(pi,access);
 	const temporary = new EphemeralStore(join(getAgentDir(),"pi-vault","ephemeral-keys"),
 		record => pi.appendEntry(ENTRY_TYPE,record));
 	function restoreBranch(ctx: ExtensionContext): void {
@@ -157,10 +159,10 @@ export default async function vaultExtension(pi: ExtensionAPI): Promise<void> {
 			await refreshStatusAndProviders(ctx, true);
 		},
 		sessionApprovedExecIds,
-		temporary, grants,
+		temporary, grants, access,
 	);
 
-	installReferenceHook(pi,controller,temporary,grants);
+	installReferenceHook(pi,controller,temporary,grants,beforeCall);
 	registerSaveTool(pi,controller,temporary,ctx => refreshStatusAndProviders(ctx));
 	registerTemporaryTools(pi, controller, temporary);
 	registerVaultTools(pi, controller, {

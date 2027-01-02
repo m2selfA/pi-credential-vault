@@ -158,6 +158,7 @@ export interface ExternalSourcesConfig {
 }
 
 export interface VaultConfig {
+	readonly mcpPolicy?: import("./security/mcp-policy.js").McpPolicy;
 	/** Local masked entry choices; absent in settings predating the framed dialog. */
 	readonly secretDialog?: Partial<import("./config/dialog.js").DialogPreferences>;
 	readonly externalSources?: ExternalSourcesConfig;

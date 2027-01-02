@@ -23,6 +23,7 @@ import type {
 import { normalizeExternalSources } from "../services/external-sources.js";
 import { DEFAULT_CONFIG, SETTINGS_KEY } from "./defaults.js";
 import { dialogPreferences } from "./dialog.js";
+import { parsePolicy } from "../security/mcp-policy.js";
 
 function getSettingsFile(): string {
 	return join(getAgentDir(), "settings.json");
@@ -114,6 +115,7 @@ export function normalizeConfig(raw: unknown): VaultConfig {
 
 	return {
 		backend: normalizeBackendType(obj.backend),
+		...(obj.mcpPolicy === undefined ? {} : {mcpPolicy:parsePolicy(obj.mcpPolicy)}),
 		secretDialog: dialogPreferences(obj.secretDialog),
 		ephemeralLifetimeMinutes: typeof obj.ephemeralLifetimeMinutes === "number" && Number.isInteger(obj.ephemeralLifetimeMinutes)
 			&& obj.ephemeralLifetimeMinutes >= 1 && obj.ephemeralLifetimeMinutes <= 1440
@@ -147,6 +149,7 @@ export function normalizeConfig(raw: unknown): VaultConfig {
 // ---------------------------------------------------------------------------
 
 export interface VaultController {
+	hasInvalidMcpPolicy?(): boolean;
 	assertSettingsCurrent(): void;
 	getConfig(): VaultConfig;
 	setConfig(next: VaultConfig): void;
@@ -162,6 +165,7 @@ export interface VaultController {
 export function createVaultController(): VaultController {
 	let config: VaultConfig = DEFAULT_CONFIG;
 	let loadedSettings: unknown;
+	let invalidPolicy=false;
 	function assertSettingsCurrent(settings = readSettingsFile()): void {
 		if (!isDeepStrictEqual(settings[SETTINGS_KEY],loadedSettings)) {
 			throw new Error("Vault settings changed on disk. Reload Pi before continuing.");
@@ -173,7 +177,14 @@ export function createVaultController(): VaultController {
 		const settings = readSettingsFile();
 		const raw = settings[SETTINGS_KEY];
 		loadedSettings = raw;
-		config = normalizeConfig(raw);
+		invalidPolicy=false;
+		try { config=normalizeConfig(raw); }
+		catch (error) {
+			// A malformed policy must not unload all Vault hooks or be overwritten.
+			if (!raw || typeof raw!=="object" || !Object.hasOwn(raw,"mcpPolicy")) throw error;
+			config=normalizeConfig({...raw,mcpPolicy:undefined});
+			invalidPolicy=true;
+		}
 		clearBackendCache();
 		try {
 			backend = createBackend(config.backend, config);
@@ -183,6 +194,7 @@ export function createVaultController(): VaultController {
 	}
 
 	function saveConfig(next: VaultConfig): void {
+		if (invalidPolicy) throw new Error("Repair invalid mcpPolicy and reload before saving Vault settings.");
 		const normalized = normalizeConfig(next);
 		const settings = readSettingsFile();
 		assertSettingsCurrent(settings);
@@ -203,6 +215,7 @@ export function createVaultController(): VaultController {
 	loadConfig();
 
 	return {
+		hasInvalidMcpPolicy:()=>invalidPolicy,
 		assertSettingsCurrent,
 		getConfig() {
 			return config;

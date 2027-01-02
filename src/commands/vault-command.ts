@@ -46,8 +46,6 @@ import type {
 	ExecApprovalMode,
 } from "../types.js";
 import {
-	getSubcommandDescription,
-	getSubcommands,
 	parseFlagArgs,
 	parseVaultArgs,
 } from "./parse-args.js";
@@ -57,6 +55,8 @@ import { vaultSignal } from "../ui/approval-dialog.js";
 import { askMasked } from "../ui/secret-dialog.js";
 import { dialogPreferences } from "../config/dialog.js";
 import type { EphemeralStore } from "../security/ephemeral-store.js";
+import {completeVault} from "./completion.js";
+import type {McpAccess} from "../security/mcp-policy.js";
 import { redactions } from "../security/redaction-registry.js";
 
 export type ProviderStateGetter = () => readonly string[];
@@ -69,98 +69,20 @@ export function registerVaultCommand(
 	sessionApprovedExecIds?: Set<string>,
 	temporary?: EphemeralStore,
 	grants?: ExternalGrants,
+	mcp?: McpAccess,
 ): void {
-	const subcommands = getSubcommands();
 
 	pi.registerCommand("vault", {
 		description: "Credential vault management",
 
 		getArgumentCompletions(prefix: string) {
-			const tokens = prefix.trim().split(/\s+/);
-			const first = tokens[0] ?? "";
-
-			if (tokens.length >= 2 && first === "export") {
-				const targetPrefix = tokens[1] ?? "";
-				return VALID_EXPORT_TARGETS.filter((t) =>
-					t.startsWith(targetPrefix),
-				).map((t) => ({
-					value: `export ${t}`,
-					label: t,
-					description: `Export to ${t} backend`,
-				}));
-			}
-
-			if (tokens.length >= 2 && first === "import") {
-				const flagPrefix = tokens[1] ?? "";
-				if ("--prune".startsWith(flagPrefix)) {
-					return [
-						{
-							value: "import --prune",
-							label: "--prune",
-							description: "Remove imported entries from auth.json after copying",
-						},
-					];
-				}
-			}
-
-			if (tokens.length >= 2 && first === "trust") {
-				const argPrefix = tokens[1] ?? "";
-				const options = [
-					{
-						value: "trust --all",
-						label: "--all",
-						description: "Allow stored environment bindings unless an entry requires approval",
-					},
-					{
-						value: "trust --mode auto",
-						label: "--mode auto",
-						description: "Allow vault_exec without prompting by default",
-					},
-					{
-						value: "trust --mode ask",
-						label: "--mode ask",
-						description: "Prompt once unless credential is trusted",
-					},
-					{
-						value: "trust --mode always",
-						label: "--mode always",
-						description: "Always prompt on every vault_exec call",
-					},
-				];
-				return options.filter(
-					(o) =>
-						o.label.startsWith(argPrefix) ||
-						o.value.startsWith(`trust ${argPrefix}`),
-				);
-			}
-
-			if (tokens.length >= 2 && first === "untrust") {
-				const argPrefix = tokens[1] ?? "";
-				if ("--all".startsWith(argPrefix)) {
-					return [
-						{
-							value: "untrust --all",
-							label: "--all",
-							description: "Reset global mode to ask and clear trusted credentials",
-						},
-					];
-				}
-			}
-
-			if (!first) {
-				return subcommands.map((cmd) => ({
-					value: cmd,
-					label: cmd,
-					description: getSubcommandDescription(cmd),
-				}));
-			}
-			return subcommands
-				.filter((cmd) => cmd.startsWith(first))
-				.map((cmd) => ({
-					value: cmd,
-					label: cmd,
-					description: getSubcommandDescription(cmd),
-				}));
+			return completeVault(prefix,{
+				services:()=>mcp?.list()??[],
+				ids:()=>controller.getBackend().list(),
+				trusted:()=>[...controller.getConfig().trustedExecCredentials??[],...sessionApprovedExecIds??[]],
+				temporary:()=>temporary?.activeIds()??[],
+				grants:()=>grants?.activeIds(mcp?.cwd??process.cwd())??[],
+			});
 		},
 
 		async handler(args: string, ctx: ExtensionCommandContext) {
@@ -181,6 +103,8 @@ export function registerVaultCommand(
 			}
 
 			switch (parsed.subcommand) {
+				case "mcp":
+					return mcp?.command(parsed.args,ctx);
 				case "show":
 					return handleShow(controller, getOverriddenProviders, ctx);
 				case "verify":
@@ -1276,6 +1200,7 @@ function handleHelp(ctx: ExtensionCommandContext): void {
 		"/vault trust [id|--all]    Trust persistent environment bindings",
 		"/vault untrust [id|--all]  Require vault_exec prompts again",
 		"/vault path                Show config and vault file locations",
+		"/vault mcp list | allow|deny|strict|reset|explain <server>",
 		"/vault help                This message",
 	].join("\n");
 

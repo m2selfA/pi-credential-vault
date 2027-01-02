@@ -13,6 +13,12 @@ If you exposed a real secret, revoke or rotate it with the issuer first. Deletin
 - Only install extensions and packages you trust. Extensions, local account access, terminal capture, clipboard tools and other programs on the host are outside this protection boundary.
 - A successful save does not authorize automatic execution. Broad or permanent trust applies to future commands; prefer one-time approval.
 
+## MCP grants and local artifacts
+
+`passthrough` opts out of Vault result inspection for the authorized MCP server. It is not a bypass of Pi permissions or credential input approval. Do not grant it to a service that may echo secrets. Endpoint binding is a configuration check, not attestation: mutable binaries, scripts, environment, headers, redirects and server-side changes remain trust boundaries. Deny applies to calls through Pi's registered tool pipeline, not MCP startup, independent clients or network access.
+
+Pi 1.12 writes the original large response **before** the `tool_result` event. The plugin does not read, erase or sanitize that MCP attachment. Both a safe preview and withheld output can coexist with raw data on disk. A host pre-save filtering API would be required to prevent this. The plugin does not patch the installed SDK. Restrict access to temporary storage accordingly.
+
 ## Storage and recovery
 
 Keep identity files, encrypted vaults, temporary keys, configuration and session backups out of source control. Protect the agent directory with OS permissions. `passthrough` uses plaintext files; it is not encrypted storage.
