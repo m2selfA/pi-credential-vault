@@ -5,6 +5,7 @@ coverage/
 *.log
 *.tgz
 .vitest/
+/.wakeplane/
 
 # Local Pi state, credentials, and encrypted or exported vault data
 .pi/
